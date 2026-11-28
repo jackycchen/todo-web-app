@@ -79,6 +79,14 @@
         placeholder="想做点什么?按回车添加"
         maxlength="200"
       >
+      <label class="visually-hidden" for="todo-due-input">截止时间(可选)</label>
+      <input
+        type="datetime-local"
+        id="todo-due-input"
+        class="todo-due-input"
+        aria-label="截止时间(可选)"
+        title="截止时间(可选)"
+      >
       <button type="submit" class="todo-add-btn">添加</button>
     </form>
 
@@ -90,9 +98,10 @@
       </div>
 
       <!-- 排序切换:仅前端视图偏好,不影响服务端顺序与数据结构 -->
-      <div id="sort-controls" class="filters sort-controls" role="group" aria-label="按优先级排序">
+      <div id="sort-controls" class="filters sort-controls" role="group" aria-label="排序方式">
         <button type="button" id="sort-order-desc" class="filter-btn is-active" data-sort="desc" aria-pressed="true" aria-label="按优先级从高到低排序">高→低</button>
         <button type="button" id="sort-order-asc" class="filter-btn" data-sort="asc" aria-pressed="false" aria-label="按优先级从低到高排序">低→高</button>
+        <button type="button" id="sort-order-due" class="filter-btn" data-sort="due" aria-pressed="false" aria-label="按截止时间从早到晚排序">截止时间</button>
       </div>
 
       <!-- 关键字搜索:与上方三态筛选组合生效,清空后恢复普通列表 -->

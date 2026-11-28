@@ -15,6 +15,12 @@
    */
   var currentSortOrder = core.SORT_ORDERS.DESC;
 
+  /**
+   * 当前排序维度:priority(默认,按优先级)/ due(按截止时间升序)。
+   * 同样是视图偏好,不影响 todos 本身或服务端顺序。
+   */
+  var currentSortMode = core.DEFAULT_SORT_MODE;
+
   /** 完成/淡出过渡时长(ms),需与 style.css 中的过渡时长保持一致 */
   var TRANSITION_MS = 350;
 
@@ -68,7 +74,7 @@
   /** 同步提示("已在其他设备更新")的展示时长 */
   var NOTICE_MS = 4000;
 
-  /** 待办数组,每项形如 { id, text, completed, priority, createdAt, updatedAt } */
+  /** 待办数组,每项形如 { id, text, completed, priority, dueAt, createdAt, updatedAt } */
   var todos = [];
 
   /** 上次成功同步到服务端的快照,用于计算增量 */
@@ -104,9 +110,9 @@
   var clearStatusTimer = null;
 
   /**
-   * 当前编辑态:{ id, value, selectionStart, selectionEnd, composing }。
+   * 当前编辑态:{ id, value, dueValue, selectionStart, selectionEnd, composing, focusInside }。
    * 保存在模块级而非 DOM 上,以便轮询/保存引起的整表重绘后,
-   * 仍能恢复输入框与用户尚未提交的内容。
+   * 仍能恢复输入框与用户尚未提交的内容。dueValue 为 datetime-local 输入值。
    */
   var editState = null;
 
@@ -126,6 +132,7 @@
 
   var form = document.getElementById("todo-form");
   var input = document.getElementById("todo-input");
+  var dueInput = document.getElementById("todo-due-input");
   var list = document.getElementById("todo-list");
   var statsCompleted = document.getElementById("stats-completed");
   var statsTotal = document.getElementById("stats-total");
@@ -207,6 +214,7 @@
       text: t.text,
       completed: t.completed,
       priority: core.normalizePriority(t.priority),
+      dueAt: core.normalizeDueAt(t.dueAt),
       createdAt: t.createdAt,
       updatedAt: t.updatedAt
     };
@@ -242,7 +250,8 @@
         return (
           lastSynced[i].text !== item.text ||
           lastSynced[i].completed !== item.completed ||
-          core.normalizePriority(lastSynced[i].priority) !== core.normalizePriority(item.priority)
+          core.normalizePriority(lastSynced[i].priority) !== core.normalizePriority(item.priority) ||
+          core.normalizeDueAt(lastSynced[i].dueAt) !== core.normalizeDueAt(item.dueAt)
         );
       }
     }
@@ -312,9 +321,11 @@
       var priorityChanged =
         !!prev &&
         core.normalizePriority(prev.priority) !== core.normalizePriority(t.priority);
+      var dueChanged =
+        !!prev && core.normalizeDueAt(prev.dueAt) !== core.normalizeDueAt(t.dueAt);
       if (!prev) {
         ops.push({ type: "create", id: t.id, sent: cloneItem(t), promise: api.createTodo(t) });
-      } else if (prev.text !== t.text || prev.completed !== t.completed || priorityChanged) {
+      } else if (prev.text !== t.text || prev.completed !== t.completed || priorityChanged || dueChanged) {
         ops.push({
           type: "update",
           id: t.id,
@@ -322,7 +333,9 @@
           promise: api.updateTodo(t.id, {
             text: t.text,
             completed: t.completed,
-            priority: core.normalizePriority(t.priority)
+            priority: core.normalizePriority(t.priority),
+            // 显式提交 dueAt(null 表示清除),否则服务端会保留旧值
+            dueAt: core.normalizeDueAt(t.dueAt)
           })
         });
       }
@@ -351,6 +364,7 @@
                 text: res.text,
                 completed: !!res.completed,
                 priority: core.normalizePriority(res.priority),
+                dueAt: core.normalizeDueAt(res.dueAt),
                 createdAt: res.createdAt,
                 updatedAt: res.updatedAt
               }
@@ -367,6 +381,7 @@
           todos[idx].updatedAt = serverItem.updatedAt;
           todos[idx].createdAt = serverItem.createdAt;
           todos[idx].priority = serverItem.priority;
+          todos[idx].dueAt = serverItem.dueAt;
         }
         // 快照记录"服务端已确认的版本",这样请求期间的新本地改动下次仍会被提交
         setLastSyncedItem(serverItem);
@@ -478,6 +493,7 @@
         text: typeof remote.text === "string" ? remote.text : "",
         completed: !!remote.completed,
         priority: core.normalizePriority(remote.priority),
+        dueAt: core.normalizeDueAt(remote.dueAt),
         createdAt: remote.createdAt,
         updatedAt: remoteUpdatedAt
       };
@@ -497,7 +513,8 @@
         if (
           local.text !== remoteItem.text ||
           local.completed !== remoteItem.completed ||
-          core.normalizePriority(local.priority) !== remoteItem.priority
+          core.normalizePriority(local.priority) !== remoteItem.priority ||
+          core.normalizeDueAt(local.dueAt) !== remoteItem.dueAt
         ) {
           conflict = true;
         }
@@ -727,7 +744,11 @@
    * 搜索态同样走这里,保证搜索结果与普通列表共用同一套排序口径。
    */
   function getVisibleTodos() {
-    return core.sortTodos(core.getVisibleTodos(getActiveTodos(), currentFilter), currentSortOrder);
+    return core.sortTodos(
+      core.getVisibleTodos(getActiveTodos(), currentFilter),
+      currentSortOrder,
+      currentSortMode
+    );
   }
 
   function render() {
@@ -756,7 +777,11 @@
 
   function createTodoItem(todo) {
     var li = document.createElement("li");
-    li.className = "todo-item" + (todo.completed ? " is-completed" : "");
+    var overdue = core.isOverdue(todo, Date.now());
+    li.className =
+      "todo-item" +
+      (todo.completed ? " is-completed" : "") +
+      (overdue ? " is-overdue" : "");
     li.dataset.id = todo.id;
 
     var checkbox = document.createElement("input");
@@ -799,6 +824,17 @@
     li.appendChild(text);
     li.appendChild(del);
     li.appendChild(priority);
+
+    // 截止时间文案:仅在有截止时间时展示。DOM 顺序追加在末尾,
+    // 视觉位置由 CSS order 控制,避免影响其他按钮的既有顺序。
+    var dueAt = core.normalizeDueAt(todo.dueAt);
+    if (dueAt !== null) {
+      var due = document.createElement("span");
+      due.className = "todo-due";
+      due.textContent = "截止 " + core.formatDueAt(dueAt);
+      if (overdue) due.setAttribute("aria-label", "已过期");
+      li.appendChild(due);
+    }
     return li;
   }
 
@@ -1004,8 +1040,8 @@
 
   /* ---------- 交互 ---------- */
 
-  function addTodo(text) {
-    var next = core.addTodo(todos, text);
+  function addTodo(text, dueAt) {
+    var next = core.addTodo(todos, text, dueAt);
     // 空文本/纯空白时不新增,与表单校验保持一致的幂等语义
     if (next.length === todos.length) {
       input.focus();
@@ -1050,6 +1086,8 @@
     if (!toggled) return;
 
     li.classList.toggle("is-completed", toggled.completed);
+    // 完成态变化会影响「是否过期」的视觉标记,同步更新
+    li.classList.toggle("is-overdue", core.isOverdue(toggled, Date.now()));
     var checkbox = li.querySelector(".todo-checkbox");
     if (checkbox) {
       checkbox.checked = toggled.completed;
@@ -1112,11 +1150,33 @@
     if (typeof editor.selectionEnd === "number") editState.selectionEnd = editor.selectionEnd;
   }
 
+  /** 记录截止时间输入框的内容(datetime-local 字符串) */
+  function rememberEditDueValue(dueEditor) {
+    if (!editState || !dueEditor) return;
+    editState.dueValue = dueEditor.value;
+  }
+
   /**
-   * 在指定列表项上挂载编辑输入框。
+   * 失焦保存的延迟提交:焦点只是从文本输入框移到同一行的截止时间输入框时,
+   * 不能把它当作「编辑结束」而提前销毁另一个输入框,因此延迟到本轮事件结束,
+   * 由 focus 处理器把 focusInside 置回 true 来取消提交。
+   */
+  function scheduleBlurCommit(li, id, editor) {
+    if (!editState || editState.id !== id) return;
+    editState.focusInside = false;
+    window.setTimeout(function () {
+      if (!editState || editState.id !== id) return;
+      if (editState.focusInside) return;
+      rememberEditValue(editor);
+      commitEdit(li, id, editor);
+    }, 0);
+  }
+
+  /**
+   * 在指定列表项上挂载编辑输入框(文本 + 截止时间)。
    * selectionStart/selectionEnd 用于重绘后恢复光标;不传则默认全选。
    */
-  function attachEditor(li, id, value, selectionStart, selectionEnd) {
+  function attachEditor(li, id, value, selectionStart, selectionEnd, dueValue) {
     var textEl = li.querySelector(".todo-text");
     if (!textEl) return null;
 
@@ -1153,17 +1213,56 @@
       }
     });
 
+    editor.addEventListener("focus", function () {
+      if (editState && editState.id === id) editState.focusInside = true;
+    });
+
     // 失焦即保存:点击页面其他位置不再丢弃未提交的编辑
     editor.addEventListener("blur", function () {
       if (isRendering) return;
       if (!editState || editState.id !== id) return;
       rememberEditValue(editor);
-      commitEdit(li, id, editor);
+      scheduleBlurCommit(li, id, editor);
+    });
+
+    // 截止时间编辑框:与文本一起编辑,留空表示清除截止时间
+    var dueEditor = document.createElement("input");
+    dueEditor.type = "datetime-local";
+    dueEditor.className = "todo-edit-due";
+    dueEditor.value = dueValue || "";
+    dueEditor.setAttribute("aria-label", "编辑截止时间(留空表示清除)");
+    dueEditor.title = "截止时间(留空表示清除)";
+
+    dueEditor.addEventListener("input", function () {
+      rememberEditDueValue(dueEditor);
+    });
+    dueEditor.addEventListener("focus", function () {
+      if (editState && editState.id === id) editState.focusInside = true;
+    });
+    dueEditor.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        if (isComposingEvent(e, dueEditor)) return;
+        e.preventDefault();
+        rememberEditValue(editor);
+        rememberEditDueValue(dueEditor);
+        commitEdit(li, id, editor);
+      } else if (e.key === "Escape") {
+        if (isComposingEvent(e, dueEditor)) return;
+        e.preventDefault();
+        cancelEdit(li);
+      }
+    });
+    dueEditor.addEventListener("blur", function () {
+      if (isRendering) return;
+      if (!editState || editState.id !== id) return;
+      rememberEditDueValue(dueEditor);
+      scheduleBlurCommit(li, id, editor);
     });
 
     textEl.hidden = true;
     li.classList.add("is-editing");
     li.insertBefore(editor, textEl.nextSibling);
+    li.insertBefore(dueEditor, editor.nextSibling);
 
     editor.focus();
     if (typeof selectionStart === "number" && typeof selectionEnd === "number") {
@@ -1194,17 +1293,19 @@
     editState = {
       id: id,
       value: todos[idx].text,
+      dueValue: core.dueAtToInputValue(todos[idx].dueAt),
       selectionStart: null,
       selectionEnd: null,
-      composing: false
+      composing: false,
+      focusInside: false
     };
-    attachEditor(li, id, todos[idx].text);
+    attachEditor(li, id, todos[idx].text, null, null, editState.dueValue);
   }
 
   /**
    * 保存编辑。
-   *  - 空白文本或内容未变化:数据不变,仅退出编辑态
-   *  - 仅当 core.editTodo 返回新数组时持久化并重绘
+   *  - 文本与截止时间都未变化(或文本为空白):数据不变,仅退出编辑态
+   *  - 任一字段变化:合并计算后持久化并重绘;截止时间留空表示清除
    */
   function commitEdit(li, id, editor) {
     // 已提交/取消(如 Enter 后又触发 blur)时直接忽略,避免重复保存
@@ -1218,7 +1319,13 @@
 
     var raw = editor ? editor.value : editState.value;
     var normalized = raw == null ? "" : String(raw).trim();
-    if (!normalized || normalized === todos[idx].text) {
+    var dueRaw = editState.dueValue == null ? "" : String(editState.dueValue);
+    var nextDue = core.dueInputToDueAt(dueRaw);
+    var currentDue = core.normalizeDueAt(todos[idx].dueAt);
+    var textChanged = !!normalized && normalized !== todos[idx].text;
+    var dueChanged = nextDue !== currentDue;
+
+    if (!textChanged && !dueChanged) {
       // 空白文本或未改动:不写入、不整表重绘,保持其他交互(如点击删除)可用
       exitEditMode(li);
       return;
@@ -1226,7 +1333,8 @@
 
     // 先清除编辑态,避免 render/失焦重入
     editState = null;
-    var next = core.editTodo(todos, id, raw);
+    var next = textChanged ? core.editTodo(todos, id, raw) : todos;
+    if (dueChanged) next = core.setDueAt(next, id, nextDue);
     if (next === todos) {
       exitEditMode(li);
       return;
@@ -1241,12 +1349,14 @@
     exitEditMode(li);
   }
 
-  /** 移除输入框、恢复文本展示并清除编辑态 */
+  /** 移除输入框(文本 + 截止时间)、恢复文本展示并清除编辑态 */
   function exitEditMode(li) {
     editState = null;
     if (!li || !li.classList || !li.classList.contains("is-editing")) return;
     var editor = li.querySelector(".todo-edit-input");
     if (editor && editor.parentNode) editor.parentNode.removeChild(editor);
+    var dueEditor = li.querySelector(".todo-edit-due");
+    if (dueEditor && dueEditor.parentNode) dueEditor.parentNode.removeChild(dueEditor);
     var textEl = li.querySelector(".todo-text");
     if (textEl) textEl.hidden = false;
     li.classList.remove("is-editing");
@@ -1283,7 +1393,8 @@
       editState.id,
       editState.value,
       editState.selectionStart,
-      editState.selectionEnd
+      editState.selectionEnd,
+      editState.dueValue
     );
     if (!editor) editState = null;
   }
@@ -1302,10 +1413,12 @@
     }
   }
 
-  /** 同步排序按钮的选中态(复用 .is-active 样式)与 aria-pressed */
+  /** 同步排序控件的选中态(复用 .is-active 样式)与 aria-pressed */
   function syncSortControls() {
+    // 截止时间模式固定高亮「截止时间」;优先级模式按当前方向高亮对应按钮
+    var activeKey = currentSortMode === core.SORT_MODES.DUE ? "due" : currentSortOrder;
     sortButtons.forEach(function (btn) {
-      var active = btn.dataset.sort === currentSortOrder;
+      var active = btn.dataset.sort === activeKey;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
@@ -1356,14 +1469,17 @@
   }
 
   /**
-   * 切换排序方向:仅改变渲染顺序,不改动 todos、不发写请求、不持久化。
+   * 切换排序方式:仅改变渲染顺序,不改动 todos、不发写请求、不持久化。
+   * sortKey 为按钮的 data-sort 值:desc / asc 表示优先级方向,due 表示截止时间升序。
    * 回到第一页;若正在编辑的条目被排到页外,自动展开到其所在页,
    * 以便 restoreEditMode 仍能恢复输入框与未提交文本。
    */
-  function setSortOrder(order) {
-    var next = core.normalizeSortOrder(order);
-    if (next === currentSortOrder) return;
-    currentSortOrder = next;
+  function setSort(sortKey) {
+    var nextMode = sortKey === "due" ? core.SORT_MODES.DUE : core.SORT_MODES.PRIORITY;
+    var nextOrder = core.normalizeSortOrder(sortKey);
+    if (nextMode === currentSortMode && nextOrder === currentSortOrder) return;
+    currentSortMode = nextMode;
+    currentSortOrder = nextOrder;
     visibleLimit = PAGE_SIZE;
     if (editState) ensureTodoVisible(editState.id);
     syncSortControls();
@@ -1421,8 +1537,11 @@
       input.focus();
       return;
     }
-    addTodo(text);
+    // datetime-local 为空表示不设截止时间;非空按浏览器本地时区转为毫秒
+    var dueAt = dueInput ? core.dueInputToDueAt(dueInput.value) : null;
+    addTodo(text, dueAt);
     input.value = "";
+    if (dueInput) dueInput.value = "";
     input.focus();
   });
 
@@ -1465,7 +1584,7 @@
 
   sortButtons.forEach(function (btn) {
     btn.addEventListener("click", function () {
-      setSortOrder(btn.dataset.sort);
+      setSort(btn.dataset.sort);
     });
   });
 

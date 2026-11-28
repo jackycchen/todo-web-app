@@ -63,6 +63,7 @@ test("旧库迁移:新增 updated_at/deleted 列并回填 updatedAt", () => {
     assert.equal(items[0].updatedAt, 1234567890123, "updatedAt 应回填为 created_at");
     assert.equal(items[0].deleted, false);
     assert.equal(items[0].priority, 1, "旧数据迁移后优先级应默认「普通」");
+    assert.equal(items[0].dueAt, null, "旧库补 due_at 列后既有条目应无截止时间");
 
     // 旧数据也要能被增量接口拉到
     const changes = store.getChangedTodos(1, 0);
@@ -75,11 +76,14 @@ test("旧库迁移:新增 updated_at/deleted 列并回填 updatedAt", () => {
       id: "new-todo",
       text: "新数据",
       completed: false,
+      dueAt: 1700000000000,
       createdAt: 1234567890124
     });
     assert.ok(Number.isSafeInteger(inserted.updatedAt));
     assert.ok(inserted.updatedAt > inserted.createdAt);
     assert.equal(inserted.priority, 1, "未指定优先级时默认「普通」");
+    assert.equal(inserted.dueAt, 1700000000000, "迁移后的库可以写入截止时间");
+    assert.equal(store.getTodo(1, "new-todo").dueAt, 1700000000000);
   } finally {
     store.close();
     cleanup(dbPath);

@@ -182,6 +182,27 @@ body {
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
+/* 截止时间输入(新增表单,可选) */
+.todo-due-input {
+  flex-shrink: 0;
+  max-width: 180px;
+  padding: 10px 12px;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.todo-due-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
 .todo-add-btn {
   padding: 0 22px;
   font-size: 15px;
@@ -421,6 +442,25 @@ body {
   box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
+/* 编辑态下的截止时间输入:与文本编辑框并列,留空表示清除 */
+.todo-edit-due {
+  flex-shrink: 0;
+  max-width: 180px;
+  padding: 3px 8px;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: none;
+}
+
+.todo-edit-due:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
 /* 已完成:整条淡化,文字划线从左到右绘制 */
 .todo-item.is-completed {
   opacity: 0.55;
@@ -454,6 +494,43 @@ body {
 .todo-item.is-leaving {
   opacity: 0;
   transform: translateX(10px) scale(0.98);
+}
+
+/* 截止时间文案:视觉位置排在文本之后、优先级之前(DOM 中追加在末尾) */
+.todo-due {
+  order: 0;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--bg-accent);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* 已过期且未完成:颜色 + 加粗 + ⚠ 前缀,深色主题复用同一组语义变量 */
+.todo-item.is-overdue {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.todo-item.is-overdue .todo-text {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.todo-item.is-overdue .todo-text::before {
+  content: "⚠ ";
+  font-weight: 700;
+}
+
+.todo-item.is-overdue .todo-due {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.todo-item.is-overdue .todo-priority {
+  border-color: var(--danger);
 }
 
 /* 优先级选择器:DOM 中位于删除按钮之后,用 order 在视觉上排到它前面 */

@@ -167,3 +167,72 @@ test("数据库连接设置 busy_timeout = 5000ms", () => {
     store.close();
   }
 });
+
+/* ---------- 截止时间(dueAt)持久化 ---------- */
+
+test("dueAt 读写一致:插入、保留、修改、清除与非法值归一化", () => {
+  const store = openDb(":memory:");
+  try {
+    const userId = store.createUser("due_user", "x", 1000);
+    const dueAt = Date.UTC(2030, 0, 1, 8, 0);
+
+    const created = store.insertTodo(userId, {
+      id: "d1",
+      text: "有截止时间",
+      completed: false,
+      priority: 1,
+      dueAt,
+      createdAt: 1000
+    });
+    assert.equal(created.dueAt, dueAt);
+
+    const noDue = store.insertTodo(userId, {
+      id: "d2",
+      text: "无截止时间",
+      completed: false,
+      priority: 1,
+      createdAt: 1001
+    });
+    assert.equal(noDue.dueAt, null, "未提供 dueAt 时存为 NULL");
+
+    // patch 不带 dueAt:保留原值(编辑文本/切换完成态不能静默清空)
+    assert.equal(store.updateTodo(userId, "d1", { text: "改名" }).dueAt, dueAt);
+    assert.equal(store.updateTodo(userId, "d1", { completed: true }).dueAt, dueAt);
+
+    // 显式 null:清除
+    assert.equal(store.updateTodo(userId, "d1", { dueAt: null }).dueAt, null);
+
+    // 再次修改与 ON CONFLICT 覆盖路径
+    const nextDue = dueAt + 60_000;
+    assert.equal(store.updateTodo(userId, "d1", { dueAt: nextDue }).dueAt, nextDue);
+    const overwritten = store.insertTodo(userId, {
+      id: "d1",
+      text: "覆盖写",
+      completed: false,
+      priority: 1,
+      dueAt,
+      createdAt: 1000
+    });
+    assert.equal(overwritten.dueAt, dueAt, "ON CONFLICT 更新也应写入 due_at");
+
+    // 非法值在数据库层归一化为 NULL,不写入脏数据
+    assert.equal(store.updateTodo(userId, "d1", { dueAt: -1 }).dueAt, null);
+    const dirty = store.insertTodo(userId, {
+      id: "d3",
+      text: "脏值",
+      completed: false,
+      dueAt: "not-a-timestamp",
+      createdAt: 1002
+    });
+    assert.equal(dirty.dueAt, null);
+
+    // 全量与增量读取都带 dueAt
+    assert.equal(store.getTodos(userId).find((t) => t.id === "d2").dueAt, null);
+    assert.ok(
+      store.getChangedTodos(userId, 0).every((t) => "dueAt" in t),
+      "增量结果同样包含 dueAt"
+    );
+  } finally {
+    store.close();
+  }
+});

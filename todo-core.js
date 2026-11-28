@@ -43,6 +43,27 @@
   var SORT_ORDERS = { DESC: "desc", ASC: "asc" };
   var DEFAULT_SORT_ORDER = SORT_ORDERS.DESC;
 
+  /**
+   * 列表排序维度(仅前端视图偏好,不参与持久化):
+   *  - priority 按优先级排序,方向由 SORT_ORDERS 决定(默认)
+   *  - due      按截止时间升序:有截止时间的在前(由早到晚),无截止时间的排在末尾;
+   *             同一截止时间仍按 createdAt 升序,保证顺序稳定。
+   * 缺省/非法模式一律回落到 priority,保持原有列表观感不变。
+   */
+  var SORT_MODES = { PRIORITY: "priority", DUE: "due" };
+  var DEFAULT_SORT_MODE = SORT_MODES.PRIORITY;
+
+  /**
+   * 归一化截止时间:只接受「非负安全整数毫秒时间戳」。
+   * 字符串(含数字字符串)、小数、负数、NaN/Infinity、超出 2^53-1 的值
+   * 一律视为「没有截止时间」(null),避免非法值混入排序与持久化。
+   */
+  function normalizeDueAt(value) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      ? value
+      : null;
+  }
+
   /** 把任意输入归一化为合法优先级;非法/缺失一律视为「普通」 */
   function normalizePriority(value) {
     return value === PRIORITIES.LOW ||
@@ -61,21 +82,22 @@
   }
 
   /** 创建一条新待办(不改动传入的 todos,交由 addTodo 处理) */
-  function createTodo(text, priority) {
+  function createTodo(text, priority, dueAt) {
     return {
       id: generateId(),
       text: text,
       completed: false,
       priority: normalizePriority(priority),
+      dueAt: normalizeDueAt(dueAt),
       createdAt: Date.now()
     };
   }
 
-  /** 追加一条待办,返回新数组(不修改入参) */
-  function addTodo(todos, text) {
+  /** 追加一条待办,返回新数组(不修改入参);dueAt 可选,缺失/非法视为无截止时间 */
+  function addTodo(todos, text, dueAt) {
     var normalized = text == null ? "" : String(text).trim();
     if (!normalized) return todos.slice();
-    return todos.concat([createTodo(normalized)]);
+    return todos.concat([createTodo(normalized, undefined, dueAt)]);
   }
 
   /**
@@ -92,6 +114,7 @@
           text: t.text,
           completed: !t.completed,
           priority: normalizePriority(t.priority),
+          dueAt: normalizeDueAt(t.dueAt),
           createdAt: t.createdAt,
           updatedAt: t.updatedAt
         };
@@ -118,6 +141,7 @@
           text: normalized,
           completed: t.completed,
           priority: normalizePriority(t.priority),
+          dueAt: normalizeDueAt(t.dueAt),
           createdAt: t.createdAt,
           updatedAt: t.updatedAt
         };
@@ -151,6 +175,34 @@
         text: t.text,
         completed: t.completed,
         priority: normalized,
+        dueAt: normalizeDueAt(t.dueAt),
+        createdAt: t.createdAt,
+        updatedAt: t.updatedAt
+      };
+    });
+    return found && changed ? next : todos;
+  }
+
+  /**
+   * 修改指定 id 的截止时间,返回新数组。
+   * dueAt 为 null/非法值时表示清除截止时间;值与当前一致或 id 不存在时
+   * 原样返回(同一引用),便于调用方用引用相等判断「无需写入」。
+   */
+  function setDueAt(todos, id, dueAt) {
+    var normalized = normalizeDueAt(dueAt);
+    var found = false;
+    var changed = false;
+    var next = todos.map(function (t) {
+      if (t.id !== id) return t;
+      found = true;
+      if (normalizeDueAt(t.dueAt) === normalized) return t;
+      changed = true;
+      return {
+        id: t.id,
+        text: t.text,
+        completed: t.completed,
+        priority: normalizePriority(t.priority),
+        dueAt: normalized,
         createdAt: t.createdAt,
         updatedAt: t.updatedAt
       };
@@ -186,13 +238,127 @@
     return order === SORT_ORDERS.ASC ? SORT_ORDERS.ASC : SORT_ORDERS.DESC;
   }
 
+  /** 把任意输入归一化为合法排序维度;非法/缺失一律回落到默认的 priority */
+  function normalizeSortMode(mode) {
+    return mode === SORT_MODES.DUE ? SORT_MODES.DUE : SORT_MODES.PRIORITY;
+  }
+
   /**
-   * 按指定方向排序(视图用,返回新数组,不改动入参)。
-   * order 缺省或非法时等价于原有 DESC 行为,保持向后兼容。
+   * 截止时间升序:有截止时间的在前(由早到晚),无截止时间的排在最后;
+   * 同一截止时间(含都无截止时间)按 createdAt 升序,保证顺序稳定。
    */
-  function sortTodos(todos, order) {
-    var compare =
-      normalizeSortOrder(order) === SORT_ORDERS.ASC ? compareTodosAsc : compareTodos;
+  function compareTodosByDue(a, b) {
+    var da = normalizeDueAt(a && a.dueAt);
+    var db = normalizeDueAt(b && b.dueAt);
+    if (da !== db) {
+      if (da === null) return 1;
+      if (db === null) return -1;
+      return da - db;
+    }
+    var ca = a && typeof a.createdAt === "number" ? a.createdAt : 0;
+    var cb = b && typeof b.createdAt === "number" ? b.createdAt : 0;
+    return ca - cb;
+  }
+
+  /**
+   * 是否已过期:未完成、且存在合法截止时间、且截止时间严格早于 now。
+   * 截止时间恰好等于 now 不算过期(边界取「已到点」而非「已超时」)。
+   * now 缺省/非法时取当前时间。
+   */
+  function isOverdue(todo, now) {
+    if (!todo || todo.completed) return false;
+    var dueAt = normalizeDueAt(todo.dueAt);
+    if (dueAt === null) return false;
+    var current = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+    return dueAt < current;
+  }
+
+  function pad2(value) {
+    return (value < 10 ? "0" : "") + value;
+  }
+
+  /** 把截止时间格式化为本地时间文案(YYYY-MM-DD HH:mm);无截止时间返回 null */
+  function formatDueAt(dueAt) {
+    var value = normalizeDueAt(dueAt);
+    if (value === null) return null;
+    var date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return null;
+    return (
+      date.getFullYear() +
+      "-" +
+      pad2(date.getMonth() + 1) +
+      "-" +
+      pad2(date.getDate()) +
+      " " +
+      pad2(date.getHours()) +
+      ":" +
+      pad2(date.getMinutes())
+    );
+  }
+
+  /**
+   * 把 datetime-local 输入值("YYYY-MM-DDTHH:mm",按浏览器本地时区解释)
+   * 转换为毫秒时间戳。空字符串/非法值返回 null;不存在的日期(如 2 月 30 日)
+   * 也会被拒绝,而不是让 Date 自动进位。
+   */
+  function dueInputToDueAt(value) {
+    if (typeof value !== "string") return null;
+    var raw = value.trim();
+    if (!raw) return null;
+    var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw);
+    if (!m) return null;
+    var year = Number(m[1]);
+    var month = Number(m[2]);
+    var day = Number(m[3]);
+    var hour = Number(m[4]);
+    var minute = Number(m[5]);
+    var second = m[6] ? Number(m[6]) : 0;
+    var date = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (
+      date.getFullYear() !== year ||
+      date.getMonth() !== month - 1 ||
+      date.getDate() !== day ||
+      date.getHours() !== hour ||
+      date.getMinutes() !== minute ||
+      date.getSeconds() !== second
+    ) {
+      return null;
+    }
+    return normalizeDueAt(date.getTime());
+  }
+
+  /** 把毫秒时间戳转为 datetime-local 输入值(本地时间,分钟精度);无截止时间返回 "" */
+  function dueAtToInputValue(dueAt) {
+    var value = normalizeDueAt(dueAt);
+    if (value === null) return "";
+    var date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return "";
+    return (
+      date.getFullYear() +
+      "-" +
+      pad2(date.getMonth() + 1) +
+      "-" +
+      pad2(date.getDate()) +
+      "T" +
+      pad2(date.getHours()) +
+      ":" +
+      pad2(date.getMinutes())
+    );
+  }
+
+  /**
+   * 按指定方向/维度排序(视图用,返回新数组,不改动入参)。
+   *  - mode=due:始终按截止时间升序,null 末尾(忽略 order 方向)
+   *  - 其余/缺省:沿用原有 priority DESC/ASC 语义,保持向后兼容
+   */
+  function sortTodos(todos, order, mode) {
+    var compare;
+    if (normalizeSortMode(mode) === SORT_MODES.DUE) {
+      compare = compareTodosByDue;
+    } else {
+      compare =
+        normalizeSortOrder(order) === SORT_ORDERS.ASC ? compareTodosAsc : compareTodos;
+    }
     return (Array.isArray(todos) ? todos.slice() : []).sort(compare);
   }
 
@@ -254,6 +420,7 @@
           text: item.text,
           completed: !!item.completed,
           priority: normalizePriority(item.priority),
+          dueAt: normalizeDueAt(item.dueAt),
           createdAt: item.createdAt,
           updatedAt: item.updatedAt
         };
@@ -323,7 +490,10 @@
     DEFAULT_PAGE_SIZE: DEFAULT_PAGE_SIZE,
     SORT_ORDERS: SORT_ORDERS,
     DEFAULT_SORT_ORDER: DEFAULT_SORT_ORDER,
+    SORT_MODES: SORT_MODES,
+    DEFAULT_SORT_MODE: DEFAULT_SORT_MODE,
     normalizePriority: normalizePriority,
+    normalizeDueAt: normalizeDueAt,
     generateId: generateId,
     createTodo: createTodo,
     addTodo: addTodo,
@@ -331,9 +501,16 @@
     editTodo: editTodo,
     removeTodo: removeTodo,
     setPriority: setPriority,
+    setDueAt: setDueAt,
+    isOverdue: isOverdue,
+    formatDueAt: formatDueAt,
+    dueInputToDueAt: dueInputToDueAt,
+    dueAtToInputValue: dueAtToInputValue,
     compareTodos: compareTodos,
     compareTodosAsc: compareTodosAsc,
+    compareTodosByDue: compareTodosByDue,
     normalizeSortOrder: normalizeSortOrder,
+    normalizeSortMode: normalizeSortMode,
     sortTodos: sortTodos,
     getStats: getStats,
     clearCompleted: clearCompleted,

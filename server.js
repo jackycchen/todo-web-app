@@ -74,6 +74,19 @@ function parsePriority(value) {
 }
 
 /**
+ * 校验截止时间:只接受非负安全整数毫秒时间戳,或 null(表示未设置/清除)。
+ * 不接受字符串、小数、负数、Infinity,避免前端/客户端写入无法排序或
+ * 超出 JS 精确表示范围的值。
+ */
+function parseDueAt(value) {
+  if (value === null) return { dueAt: null };
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    return { error: "dueAt 必须是毫秒时间戳(非负安全整数)或 null" };
+  }
+  return { dueAt: value };
+}
+
+/**
  * 允许匿名访问的静态资源(白名单)。
  * 只列出前端页面直接引用的文件;未列出的路径一律 404,不会落到磁盘读取,
  * 因此 server.js、lib/**、test/**、package.json、data/** 等不会被暴露。
@@ -515,6 +528,15 @@ function createApp(options = {}) {
       }
       priority = parsedPriority.priority;
     }
+    // 未提供 dueAt(或显式 null)时创建为「无截止时间」;非法值直接 400,不写库。
+    let dueAt = null;
+    if (body.dueAt !== undefined) {
+      const parsedDueAt = parseDueAt(body.dueAt);
+      if (parsedDueAt.error) {
+        return res.status(400).json({ error: parsedDueAt.error });
+      }
+      dueAt = parsedDueAt.dueAt;
+    }
     // id 与 createdAt 完全由服务端生成:客户端传入的同名字段一律忽略,
     // 避免伪造 id 覆盖已有数据或伪造创建时间。
     const item = {
@@ -522,6 +544,7 @@ function createApp(options = {}) {
       text: parsed.text,
       completed: !!body.completed,
       priority,
+      dueAt,
       createdAt: now()
     };
     try {
@@ -553,6 +576,14 @@ function createApp(options = {}) {
         return res.status(400).json({ error: parsedPriority.error });
       }
       patch.priority = parsedPriority.priority;
+    }
+    // dueAt 缺失表示不修改;显式 null 表示清除截止时间。校验先于任何写库调用。
+    if (body.dueAt !== undefined) {
+      const parsedDueAt = parseDueAt(body.dueAt);
+      if (parsedDueAt.error) {
+        return res.status(400).json({ error: parsedDueAt.error });
+      }
+      patch.dueAt = parsedDueAt.dueAt;
     }
     const updated = store.updateTodo(req.userId, req.params.id, patch);
     if (!updated) return res.status(404).json({ error: "待办不存在" });

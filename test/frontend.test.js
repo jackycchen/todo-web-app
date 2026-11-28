@@ -13,6 +13,7 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const { startServer } = require("../server.js");
+const core = require("../todo-core.js");
 
 const tmpDb = path.join(os.tmpdir(), `todo-frontend-${process.pid}-${Date.now()}.db`);
 let server;
@@ -181,7 +182,7 @@ const filterBtns = ["all", "active", "completed"].map((f) => {
   b.dataset.filter = f;
   return b;
 });
-const sortBtns = ["desc", "asc"].map((s) => {
+const sortBtns = ["desc", "asc", "due"].map((s) => {
   const b = createElement("button");
   b.dataset.sort = s;
   return b;
@@ -1347,4 +1348,133 @@ test("搜索 × 排序组合:搜索结果同样跟随排序方向,且切排序�
   // 复原为默认 desc,避免影响后续用例
   sortBtns[0].handlers.click[0]();
   assert.equal(sortBtns[0].getAttribute("aria-pressed"), "true");
+});
+
+/* ---------- 截止时间(dueAt) ---------- */
+
+test("截止时间:新增填写、过期标记、按截止时间排序、完成与编辑清除", async () => {
+  // DOM 桩不解析 index.html,截止时间输入与排序入口只能静态断言
+  const indexHtml = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  assert.match(indexHtml, /type="datetime-local"/, "新增表单应包含 datetime-local 输入");
+  assert.match(indexHtml, /id="todo-due-input"/);
+  assert.match(indexHtml, /data-sort="due"/, "排序区应包含截止时间排序按钮");
+  assert.ok(
+    indexHtml.indexOf('id="todo-input"') < indexHtml.indexOf('id="todo-due-input"'),
+    "截止时间输入应位于新增表单内"
+  );
+
+  clickTab(1);
+  fillInput("register-username", "mia");
+  fillInput("register-password", "secret1234567");
+  submitForm("register-form");
+  await flush();
+  assert.equal(getElement("app-view").hidden, false);
+
+  const now = Date.now();
+  const pastDue = core.dueAtToInputValue(now - 2 * 60 * 60 * 1000);
+  const laterDue = core.dueAtToInputValue(now + 48 * 60 * 60 * 1000);
+
+  fillInput("todo-input", "无截止");
+  submitForm("todo-form");
+  await flush();
+
+  fillInput("todo-input", "较晚截止");
+  fillInput("todo-due-input", laterDue);
+  submitForm("todo-form");
+  await flush();
+
+  fillInput("todo-input", "已过期");
+  fillInput("todo-due-input", pastDue);
+  submitForm("todo-form");
+  await flushLong();
+
+  assert.equal(getElement("todo-due-input").value, "", "提交后截止时间输入应被清空");
+
+  let serverList = await (await fetch(`${base}/api/todos`)).json();
+  const dueOf = (text) => serverList.find((t) => t.text === text).dueAt;
+  assert.equal(dueOf("无截止"), null);
+  assert.ok(dueOf("较晚截止") > now, "未来截止时间应被持久化");
+  assert.ok(dueOf("已过期") < now, "过去的截止时间应被持久化");
+
+  // 默认仍是优先级视图(同级按创建顺序),原有列表观感不变
+  assert.deepEqual(renderedItems().map((i) => i.text), ["无截止", "较晚截止", "已过期"]);
+
+  const list = getElement("todo-list");
+  const overdueLi = list.children.find((li) => li.children[1].textContent === "已过期");
+  assert.ok(overdueLi, "应渲染已过期条目");
+  assert.equal(overdueLi.classList.contains("is-overdue"), true, "未完成且过期应标记 is-overdue");
+  const dueBadge = overdueLi.children.find((c) => c.classList.contains("todo-due"));
+  assert.ok(dueBadge, "应展示截止时间文案");
+  assert.match(dueBadge.textContent, /^截止 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+  const normalLi = list.children.find((li) => li.children[1].textContent === "无截止");
+  assert.equal(normalLi.classList.contains("is-overdue"), false);
+  assert.equal(
+    normalLi.children.some((c) => c.classList.contains("todo-due")),
+    false,
+    "无截止时间不渲染文案"
+  );
+  const laterLi = list.children.find((li) => li.children[1].textContent === "较晚截止");
+  assert.equal(laterLi.classList.contains("is-overdue"), false, "未到期不标记过期");
+
+  // 切换截止时间排序:已过期(最早)-> 较晚 -> 无截止(排最后)
+  sortBtns[2].handlers.click[0]();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["已过期", "较晚截止", "无截止"]);
+  assert.equal(sortBtns[2].getAttribute("aria-pressed"), "true");
+  assert.equal(sortBtns[0].getAttribute("aria-pressed"), "false");
+  assert.equal(sortBtns[1].getAttribute("aria-pressed"), "false");
+  assert.equal(sortBtns[2].classList.contains("is-active"), true);
+
+  // 排序只是视图偏好:服务端顺序仍是 priority DESC, createdAt ASC
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.deepEqual(serverList.map((t) => t.text), ["无截止", "较晚截止", "已过期"]);
+
+  // 完成过期项:is-overdue 立即取消,但截止时间文案保留
+  clickCheckbox(0);
+  await flush();
+  const toggledLi = getElement("todo-list").children[0];
+  assert.equal(toggledLi.classList.contains("is-completed"), true);
+  assert.equal(toggledLi.classList.contains("is-overdue"), false, "已完成不应再标记过期");
+  assert.ok(toggledLi.children.some((c) => c.classList.contains("todo-due")));
+
+  // 编辑「较晚截止」并把截止时间清空 -> 从服务端清除,按 due 排序落到末尾
+  const laterIndex = renderedItems().findIndex((i) => i.text === "较晚截止");
+  const editing = startEditing(laterIndex);
+  const dueEditor = editing.li.children.find((c) => c.classList.contains("todo-edit-due"));
+  assert.ok(dueEditor, "编辑态应出现截止时间输入框");
+  assert.equal(dueEditor.value, laterDue, "编辑框应回填当前截止时间");
+  dueEditor.value = "";
+  dueEditor.handlers.input[0]({});
+  editing.editor.handlers.blur[0]({});
+  await flushLong();
+
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.equal(
+    serverList.find((t) => t.text === "较晚截止").dueAt,
+    null,
+    "编辑时留空应清除截止时间"
+  );
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["已过期", "无截止", "较晚截止"],
+    "无截止时间的两条按创建顺序排在末尾"
+  );
+
+  // 再给「无截止」补上截止时间:回车提交,立即持久化并重排
+  const noneIndex = renderedItems().findIndex((i) => i.text === "无截止");
+  const second = startEditing(noneIndex);
+  const secondDue = second.li.children.find((c) => c.classList.contains("todo-edit-due"));
+  assert.equal(secondDue.value, "", "无截止时间时编辑框为空");
+  secondDue.value = laterDue;
+  secondDue.handlers.input[0]({});
+  secondDue.handlers.keydown[0]({ key: "Enter", preventDefault() {} });
+  await flushLong();
+
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.ok(serverList.find((t) => t.text === "无截止").dueAt > now, "编辑应写入截止时间");
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["已过期", "无截止", "较晚截止"],
+    "有截止时间的条目按时间升序排在前,无截止的排最后"
+  );
 });

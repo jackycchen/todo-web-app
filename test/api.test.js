@@ -839,3 +839,98 @@ test("重复 q 参数(数组)返回 400", async () => {
   const res = await get("/api/todos?q=a&q=b", token);
   assert.equal(res.status, 400);
 });
+
+/* ---------- 截止时间(dueAt) ---------- */
+
+test("POST /api/todos 接受可选 dueAt,GET /api/todos 返回 dueAt", async () => {
+  const token = await ensureUser("due_create", "secret1234567");
+  const dueAt = Date.UTC(2030, 0, 2, 3, 4);
+
+  const withDue = await post("/api/todos", { text: "有截止时间", dueAt }, token);
+  assert.equal(withDue.status, 201);
+  assert.equal((await withDue.json()).dueAt, dueAt);
+
+  const withoutDue = await post("/api/todos", { text: "无截止时间" }, token);
+  assert.equal(withoutDue.status, 201);
+  assert.equal((await withoutDue.json()).dueAt, null, "缺省应为 null");
+
+  const explicitNull = await post("/api/todos", { text: "显式 null", dueAt: null }, token);
+  assert.equal(explicitNull.status, 201);
+  assert.equal((await explicitNull.json()).dueAt, null);
+
+  const zero = await post("/api/todos", { text: "零时间戳", dueAt: 0 }, token);
+  assert.equal(zero.status, 201, "0 是合法的非负时间戳");
+  assert.equal((await zero.json()).dueAt, 0);
+
+  const list = await (await get("/api/todos", token)).json();
+  const byText = (text) => list.find((t) => t.text === text);
+  assert.equal(byText("有截止时间").dueAt, dueAt);
+  assert.equal(byText("无截止时间").dueAt, null);
+  assert.equal(byText("显式 null").dueAt, null);
+  assert.equal(byText("零时间戳").dueAt, 0);
+
+  // 增量接口同样返回 dueAt,便于多端同步
+  const changes = await (await get("/api/todos?since=0", token)).json();
+  assert.equal(changes.find((t) => t.text === "有截止时间").dueAt, dueAt);
+});
+
+test("POST /api/todos 的非法 dueAt 返回 400 且不写库", async () => {
+  const token = await ensureUser("due_invalid_create", "secret1234567");
+
+  for (const bad of [-1, 1.5, "1700000000000", true, {}, [], Number.MAX_SAFE_INTEGER + 2]) {
+    const res = await post("/api/todos", { text: "非法截止时间", dueAt: bad }, token);
+    assert.equal(res.status, 400, `dueAt=${JSON.stringify(bad)} 应被拒绝`);
+    const body = await res.json();
+    assert.match(body.error, /dueAt/);
+  }
+
+  const list = await (await get("/api/todos", token)).json();
+  assert.equal(list.length, 0, "非法请求不应写入任何条目");
+});
+
+test("PATCH /api/todos/:id 可设置、保留与清除 dueAt", async () => {
+  const token = await ensureUser("due_patch", "secret1234567");
+  const item = (await createTodo(token, "截止时间更新")).data;
+  assert.equal(item.dueAt, null);
+
+  const first = Date.UTC(2030, 5, 1, 12, 0);
+  const setRes = await patch(`/api/todos/${item.id}`, { dueAt: first }, token);
+  assert.equal(setRes.status, 200);
+  const afterSet = await setRes.json();
+  assert.equal(afterSet.dueAt, first);
+  assert.ok(afterSet.updatedAt > item.updatedAt, "修改截止时间应刷新 updatedAt");
+
+  // 增量接口能拉到 dueAt 的变化
+  const changes = await (await get(`/api/todos?since=${item.updatedAt}`, token)).json();
+  assert.equal(changes.find((t) => t.id === item.id).dueAt, first);
+
+  // 只改文本时 dueAt 保持不变
+  const rename = await patch(`/api/todos/${item.id}`, { text: "只改名" }, token);
+  assert.equal((await rename.json()).dueAt, first, "未提交 dueAt 表示不修改");
+
+  // 只改完成态时同样保留 dueAt
+  const toggle = await patch(`/api/todos/${item.id}`, { completed: true }, token);
+  assert.equal((await toggle.json()).dueAt, first);
+
+  // 显式 null 表示清除
+  const clear = await patch(`/api/todos/${item.id}`, { dueAt: null }, token);
+  assert.equal(clear.status, 200);
+  assert.equal((await clear.json()).dueAt, null);
+
+  const full = await (await get("/api/todos", token)).json();
+  assert.equal(full.find((t) => t.id === item.id).dueAt, null);
+});
+
+test("PATCH /api/todos/:id 的非法 dueAt 返回 400 且不改变数据", async () => {
+  const token = await ensureUser("due_invalid_patch", "secret1234567");
+  const dueAt = Date.UTC(2030, 0, 1);
+  const item = (await post("/api/todos", { text: "非法更新目标", dueAt }, token).then((r) => r.json()));
+
+  for (const bad of [-1, 2.5, "1700000000000", false, [], Number.MAX_SAFE_INTEGER + 2]) {
+    const res = await patch(`/api/todos/${item.id}`, { dueAt: bad }, token);
+    assert.equal(res.status, 400, `dueAt=${JSON.stringify(bad)} 应被拒绝`);
+  }
+
+  const list = await (await get("/api/todos", token)).json();
+  assert.equal(list.find((t) => t.id === item.id).dueAt, dueAt, "非法请求不应改变原值");
+});
