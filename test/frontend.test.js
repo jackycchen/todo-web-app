@@ -162,6 +162,7 @@ const INITIAL_HIDDEN = {
   "auth-error": true,
   "empty-state": true,
   "clear-status": true,
+  "todo-due-error": true,
 };
 
 const elements = {};
@@ -1593,4 +1594,103 @@ test("截止时间:跨过截止时间后无需数据变更即自动标记过期"
   assert.equal(li.classList.contains("is-overdue"), true, "跨过截止时间后应标记过期");
   assert.match(dueEl.getAttribute("aria-label"), /已过期/);
   assert.match(dueEl.getAttribute("aria-label"), /截止 \d{4}-\d{2}-\d{2}/);
+});
+
+test("截止时间:无法识别的输入在新增与编辑时被阻断并给出提示", async () => {
+  // 承接上一条:nina 仍登录
+  const token = await loginToken("nina");
+  const authHeaders = { Authorization: "Bearer " + token };
+  const listBefore = await (
+    await fetch(`${base}/api/todos`, { headers: authHeaders })
+  ).json();
+  const beforeCount = listBefore.length;
+
+  // 年份 0000 会被 JS 的 Date 解释成 1900(两位年份规则),与输入不符 -> 无法识别。
+  // 该值在任何时区结果一致;DST 跳过的本地时间等价地走同一条「无法识别」分支。
+  const invalidInput = "0000-01-01T00:00";
+  assert.equal(core.dueInputToDueAt(invalidInput), null, "测试值本身应无法解析");
+
+  // ---------- 新增表单:阻断提交并提示 ----------
+  fillInput("todo-input", "非法截止新增");
+  fillInput("todo-due-input", invalidInput);
+  submitForm("todo-form");
+  await flush();
+
+  const dueErr = getElement("todo-due-error");
+  assert.equal(dueErr.hidden, false, "应展示截止时间错误提示");
+  assert.match(dueErr.textContent, /截止时间无法识别/);
+  assert.equal(getElement("todo-due-input").getAttribute("aria-invalid"), "true");
+  assert.equal(getElement("todo-input").value, "非法截止新增", "阻断时不应清空文本");
+  assert.equal(
+    getElement("todo-due-input").value,
+    invalidInput,
+    "阻断时不应清空用户输入,便于就地修正"
+  );
+
+  let serverList = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(serverList.length, beforeCount, "无法识别的截止时间不应创建待办");
+
+  // 修正输入:input 事件清除错误,提交后正常创建并清空表单
+  const validDue = Date.now() + 60 * 60 * 1000;
+  fillInput("todo-due-input", core.dueAtToInputValue(validDue));
+  getElement("todo-due-input").handlers.input[0]({});
+  assert.equal(dueErr.hidden, true, "修正输入后错误提示应消失");
+  assert.equal(getElement("todo-due-input").getAttribute("aria-invalid"), "false");
+
+  submitForm("todo-form");
+  await flushLong();
+  assert.equal(getElement("todo-due-input").value, "", "成功提交后清空截止时间");
+  serverList = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(serverList.length, beforeCount + 1);
+  const created = serverList.find((t) => t.text === "非法截止新增");
+  assert.ok(created && created.dueAt > Date.now(), "修正后应写入合法的截止时间");
+  const originalDue = created.dueAt;
+
+  // ---------- 编辑态:阻断提交、保持编辑态并就地提示 ----------
+  const index = renderedItems().findIndex((i) => i.text === "非法截止新增");
+  assert.ok(index >= 0, "应能定位刚创建的待办");
+  const { li, editor } = startEditing(index);
+  const dueEditor = li.children.find((c) => c.classList.contains("todo-edit-due"));
+  assert.ok(dueEditor, "编辑态应有截止时间输入框");
+
+  const noPatch = await recordFetch(async () => {
+    dueEditor.value = invalidInput;
+    dueEditor.handlers.input[0]({});
+    editor.handlers.blur[0]({});
+    await flush();
+  });
+  assert.equal(
+    noPatch.filter((u) => /\/api\/todos\/[^?]+$/.test(u.split("?")[0])).length,
+    0,
+    "非法截止时间不应发出 PATCH"
+  );
+
+  const editErr = li.querySelector(".todo-edit-due-error");
+  assert.ok(editErr, "编辑态应渲染错误提示元素");
+  assert.equal(editErr.hidden, false, "编辑态应展示截止时间错误提示");
+  assert.match(editErr.textContent, /截止时间无法识别/);
+  assert.equal(dueEditor.getAttribute("aria-invalid"), "true");
+  assert.equal(li.classList.contains("is-editing"), true, "非法输入应保持编辑态以便修正");
+
+  let after = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(
+    after.find((t) => t.id === created.id).dueAt,
+    originalDue,
+    "非法编辑不应改库"
+  );
+
+  // 修正后回车提交:错误清除并写入新值
+  const fixedDue = Date.now() + 2 * 60 * 60 * 1000;
+  dueEditor.value = core.dueAtToInputValue(fixedDue);
+  dueEditor.handlers.input[0]({});
+  assert.equal(editErr.hidden, true, "修正后编辑态错误提示应消失");
+  dueEditor.handlers.keydown[0]({ key: "Enter", preventDefault() {} });
+  await flushLong();
+
+  after = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(
+    after.find((t) => t.id === created.id).dueAt,
+    core.dueInputToDueAt(core.dueAtToInputValue(fixedDue)),
+    "修正后应写入新的截止时间(分钟精度)"
+  );
 });

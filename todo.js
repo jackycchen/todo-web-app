@@ -147,6 +147,7 @@
   var form = document.getElementById("todo-form");
   var input = document.getElementById("todo-input");
   var dueInput = document.getElementById("todo-due-input");
+  var dueError = document.getElementById("todo-due-error");
   var list = document.getElementById("todo-list");
   var statsCompleted = document.getElementById("stats-completed");
   var statsTotal = document.getElementById("stats-total");
@@ -184,6 +185,33 @@
   function clearError() {
     authError.hidden = true;
     authError.textContent = "";
+  }
+
+  /**
+   * 新增表单的截止时间错误提示。
+   * 只有「非空但无法解析/超出可往返范围」的 datetime-local 值才会走到这里
+   * (如 DST 跳过的本地时间、1970 年前或 9999 年后的年份):此时阻断提交,
+   * 而不是静默按「无截止时间」创建。
+   */
+  function showDueError(msg) {
+    if (dueError) {
+      dueError.textContent = msg;
+      dueError.hidden = false;
+    }
+    if (dueInput) dueInput.setAttribute("aria-invalid", "true");
+  }
+
+  function clearDueError() {
+    if (dueError) {
+      dueError.hidden = true;
+      dueError.textContent = "";
+    }
+    if (dueInput) dueInput.setAttribute("aria-invalid", "false");
+  }
+
+  // 修正输入后立即清除错误提示,避免错误状态滞留
+  if (dueInput && typeof dueInput.addEventListener === "function") {
+    dueInput.addEventListener("input", clearDueError);
   }
 
   function showAuth() {
@@ -606,14 +634,17 @@
     if (noticeTimer && typeof noticeTimer.unref === "function") noticeTimer.unref();
   }
 
-  // 页面隐藏时暂停轮询;恢复可见时立即拉取一次并恢复轮询
+  // 页面隐藏时暂停轮询与过期刷新定时器(后台标签页会被节流,继续跑没有收益);
+  // 恢复可见时立即补刷过期标记、拉取一次并恢复两个定时器。
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
         stopPolling();
+        stopOverdueRefresh();
       } else if (isLoggedIn()) {
         // 页面隐藏期间可能已跨过截止时间:恢复可见时立即就地补刷过期标记
         refreshOverdueMarks();
+        startOverdueRefresh();
         startPolling();
         pollTodos();
       }
@@ -897,18 +928,15 @@
    *  - is-overdue 类
    *  - 截止时间徽标的 aria-label(过期时同时播报「已过期」和具体时间)
    * 供切换完成态、定时刷新与页面重新可见时复用。
+   * 文案与 aria-label 统一取自 core.getDueBadge,避免与核心层模板重复维护。
    */
   function applyOverdueState(li, todo, now) {
     if (!li || !todo) return false;
-    var overdue = core.isOverdue(todo, now);
+    var badge = core.getDueBadge(todo, now);
+    var overdue = !!badge && badge.overdue;
     li.classList.toggle("is-overdue", overdue);
     var due = li.querySelector ? li.querySelector(".todo-due") : null;
-    if (due) {
-      var text = core.formatDueAt(todo.dueAt);
-      if (text !== null) {
-        due.setAttribute("aria-label", overdue ? "已过期,截止 " + text : "截止 " + text);
-      }
-    }
+    if (due && badge) due.setAttribute("aria-label", badge.ariaLabel);
     return overdue;
   }
 
@@ -1247,6 +1275,32 @@
   }
 
   /**
+   * 编辑态的截止时间错误提示:在列表项内就地展示,并标记输入框 aria-invalid。
+   * 与新增表单的错误提示语义一致(阻断提交 + 可见反馈),只是渲染位置贴近输入框。
+   */
+  function showEditDueError(li, msg) {
+    if (!li || typeof li.querySelector !== "function") return;
+    var err = li.querySelector(".todo-edit-due-error");
+    if (err) {
+      err.textContent = msg;
+      err.hidden = false;
+    }
+    var dueEditor = li.querySelector(".todo-edit-due");
+    if (dueEditor) dueEditor.setAttribute("aria-invalid", "true");
+  }
+
+  function clearEditDueError(li) {
+    if (!li || typeof li.querySelector !== "function") return;
+    var err = li.querySelector(".todo-edit-due-error");
+    if (err) {
+      err.textContent = "";
+      err.hidden = true;
+    }
+    var dueEditor = li.querySelector(".todo-edit-due");
+    if (dueEditor) dueEditor.setAttribute("aria-invalid", "false");
+  }
+
+  /**
    * 在指定列表项上挂载编辑输入框(文本 + 截止时间)。
    * selectionStart/selectionEnd 用于重绘后恢复光标;不传则默认全选。
    */
@@ -1309,6 +1363,7 @@
 
     dueEditor.addEventListener("input", function () {
       rememberEditDueValue(dueEditor);
+      clearEditDueError(li);
     });
     dueEditor.addEventListener("focus", function () {
       if (editState && editState.id === id) editState.focusInside = true;
@@ -1337,6 +1392,14 @@
     li.classList.add("is-editing");
     li.insertBefore(editor, textEl.nextSibling);
     li.insertBefore(dueEditor, editor.nextSibling);
+
+    // 编辑态截止时间的错误提示:初始隐藏,只在输入无法解析时展示
+    var dueErrorEl = document.createElement("span");
+    dueErrorEl.className = "todo-edit-due-error";
+    dueErrorEl.setAttribute("role", "alert");
+    dueErrorEl.hidden = true;
+    dueErrorEl.textContent = "";
+    li.insertBefore(dueErrorEl, dueEditor.nextSibling);
 
     editor.focus();
     if (typeof selectionStart === "number" && typeof selectionEnd === "number") {
@@ -1416,16 +1479,23 @@
       } else {
         nextDue = core.dueInputToDueAt(dueRaw);
         if (nextDue === null) {
-          // 浏览器 datetime-local 一般不会产出非法值;若无法解析
-          // (如 DST 跳过的本地时间或超范围年份),保留原值而不是静默清除。
+          // 无法解析/超出可往返范围(如 DST 跳过的本地时间或 1970 前/9999 后):
+          // 阻断本次提交并就地提示,保持编辑态让用户修正,而不是静默保留旧值退出。
           dueInvalid = true;
           nextDue = currentDue;
         }
       }
     }
 
+    if (dueInvalid) {
+      showEditDueError(li, "截止时间无法识别,请重新选择有效时间");
+      var dueEditor = li && li.querySelector ? li.querySelector(".todo-edit-due") : null;
+      if (dueEditor && typeof dueEditor.focus === "function") dueEditor.focus();
+      return;
+    }
+
     var textChanged = !!normalized && normalized !== todos[idx].text;
-    var dueChanged = !dueInvalid && nextDue !== currentDue;
+    var dueChanged = nextDue !== currentDue;
 
     if (!textChanged && !dueChanged) {
       // 未改动(或文本空白且截止时间未变):不写入、不整表重绘,
@@ -1460,6 +1530,8 @@
     if (editor && editor.parentNode) editor.parentNode.removeChild(editor);
     var dueEditor = li.querySelector(".todo-edit-due");
     if (dueEditor && dueEditor.parentNode) dueEditor.parentNode.removeChild(dueEditor);
+    var dueErrorEl = li.querySelector(".todo-edit-due-error");
+    if (dueErrorEl && dueErrorEl.parentNode) dueErrorEl.parentNode.removeChild(dueErrorEl);
     var textEl = li.querySelector(".todo-text");
     if (textEl) textEl.hidden = false;
     li.classList.remove("is-editing");
@@ -1640,8 +1712,20 @@
       input.focus();
       return;
     }
-    // datetime-local 为空表示不设截止时间;非空按浏览器本地时区转为毫秒
-    var dueAt = dueInput ? core.dueInputToDueAt(dueInput.value) : null;
+    // datetime-local 为空表示不设截止时间;非空按浏览器本地时区转为毫秒。
+    // 无法解析的值(DST 跳过的本地时间、超出可往返范围的年份等)阻断提交
+    // 并提示,避免静默按「无截止时间」创建后清空输入。
+    var rawDue = dueInput ? String(dueInput.value == null ? "" : dueInput.value).trim() : "";
+    var dueAt = null;
+    if (rawDue !== "") {
+      dueAt = core.dueInputToDueAt(rawDue);
+      if (dueAt === null) {
+        showDueError("截止时间无法识别,请重新选择有效时间");
+        if (dueInput && typeof dueInput.focus === "function") dueInput.focus();
+        return;
+      }
+    }
+    clearDueError();
     addTodo(text, dueAt);
     input.value = "";
     if (dueInput) dueInput.value = "";

@@ -879,6 +879,14 @@ test("POST /api/todos 接受可选 dueAt,GET /api/todos 返回 dueAt", async () 
   // 增量接口同样返回 dueAt,便于多端同步
   const changes = await (await get("/api/todos?since=0", token)).json();
   assert.equal(changes.find((t) => t.text === "有截止时间").dueAt, dueAt);
+
+  // 关键字搜索同样透出 dueAt(与全量接口字段一致)
+  const searched = await (
+    await get("/api/todos?q=" + encodeURIComponent("截止时间"), token)
+  ).json();
+  assert.equal(searched.length, 2, "应命中两条含「截止时间」的待办");
+  assert.equal(searched.find((t) => t.text === "有截止时间").dueAt, dueAt);
+  assert.equal(searched.find((t) => t.text === "无截止时间").dueAt, null);
 });
 
 test("POST /api/todos 的非法 dueAt 返回 400 且不写库", async () => {

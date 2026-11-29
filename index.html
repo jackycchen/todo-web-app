@@ -84,11 +84,13 @@
         type="datetime-local"
         id="todo-due-input"
         class="todo-due-input"
-        aria-label="截止时间(可选)"
         title="截止时间(可选)"
+        aria-describedby="todo-due-error"
       >
       <button type="submit" class="todo-add-btn">添加</button>
     </form>
+    <!-- 截止时间无法识别时的提示(由 todo.js 控制显隐) -->
+    <p id="todo-due-error" class="due-error" role="alert" hidden></p>
 
     <div class="filter-toolbar">
       <div class="filters" role="tablist" aria-label="筛选待办">
