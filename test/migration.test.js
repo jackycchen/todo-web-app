@@ -84,6 +84,16 @@ test("旧库迁移:新增 updated_at/deleted 列并回填 updatedAt", () => {
     assert.equal(inserted.priority, 1, "未指定优先级时默认「普通」");
     assert.equal(inserted.dueAt, 1700000000000, "迁移后的库可以写入截止时间");
     assert.equal(store.getTodo(1, "new-todo").dueAt, 1700000000000);
+
+    // 迁移后的库同样拒绝无法用 datetime-local 往返的超范围截止时间
+    const overRange = store.insertTodo(1, {
+      id: "over-range",
+      text: "超范围截止",
+      completed: false,
+      dueAt: 253370764800000,
+      createdAt: 1234567890125
+    });
+    assert.equal(overRange.dueAt, null, "超出上界的值在写入时归一化为 NULL");
   } finally {
     store.close();
     cleanup(dbPath);

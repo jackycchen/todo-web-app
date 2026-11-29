@@ -16,10 +16,11 @@
   var currentSortOrder = core.SORT_ORDERS.DESC;
 
   /**
-   * 当前排序维度:priority(默认,按优先级)/ due(按截止时间升序)。
+   * 当前排序维度:due(默认,按截止时间升序,满足「列表按 dueAt 升序」的
+   * 产品口径)/ priority(按优先级,配合上方方向按钮)。
    * 同样是视图偏好,不影响 todos 本身或服务端顺序。
    */
-  var currentSortMode = core.DEFAULT_SORT_MODE;
+  var currentSortMode = core.SORT_MODES.DUE;
 
   /** 完成/淡出过渡时长(ms),需与 style.css 中的过渡时长保持一致 */
   var TRANSITION_MS = 350;
@@ -61,6 +62,18 @@
       : 5000;
 
   /**
+   * 过期标记刷新间隔(ms)。默认 30s,可通过 window.TODO_OVERDUE_REFRESH_MS
+   * 覆盖(测试用)。页面空闲、数据无变化时轮询不会重绘,靠这个定时器
+   * 就地翻转 is-overdue 与无障碍标签,避免条目跨过截止时间后长时间不提示。
+   */
+  var configuredOverdueRefresh =
+    typeof window !== "undefined" ? Number(window.TODO_OVERDUE_REFRESH_MS) : NaN;
+  var OVERDUE_REFRESH_MS =
+    Number.isFinite(configuredOverdueRefresh) && configuredOverdueRefresh > 0
+      ? configuredOverdueRefresh
+      : 30000;
+
+  /**
    * 搜索输入防抖时长(ms):默认 200ms,可通过 window.TODO_SEARCH_DEBOUNCE_MS 覆盖。
    * 设为 0 时输入即检索(测试用),避免等待定时器。
    */
@@ -85,6 +98,7 @@
 
   var pollTimer = null;
   var pollInFlight = false;
+  var overdueTimer = null;
   var saveInFlight = 0;
   var saveQueue = Promise.resolve();
   var noticeTimer = null;
@@ -174,6 +188,7 @@
 
   function showAuth() {
     stopPolling();
+    stopOverdueRefresh();
     resetClearConfirm(false);
     hideClearStatus();
     resetSearchState();
@@ -186,6 +201,7 @@
   function showApp(username) {
     authView.hidden = true;
     appView.hidden = false;
+    startOverdueRefresh();
     if (currentUser) currentUser.textContent = username || "";
     // 切换账号后不应沿用上一账号的搜索条件与结果
     resetSearchState();
@@ -424,6 +440,42 @@
     }
   }
 
+  /* ---------- 过期标记定时刷新 ---------- */
+
+  /**
+   * 就地刷新当前已渲染条目的过期状态(不重建 DOM、不发请求)。
+   * 数据不变时增量轮询不会触发重绘,靠该函数让跨过截止时间的条目
+   * 及时标记为过期;同时也修正完成/取消完成后残留的 aria-label。
+   */
+  function refreshOverdueMarks(now) {
+    if (!list || !list.children) return;
+    var current = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+    for (var i = 0; i < list.children.length; i++) {
+      var li = list.children[i];
+      if (!li || !li.dataset || !li.dataset.id) continue;
+      var idx = findTodoIndex(li.dataset.id);
+      if (idx < 0) continue;
+      applyOverdueState(li, todos[idx], current);
+    }
+  }
+
+  function startOverdueRefresh() {
+    stopOverdueRefresh();
+    if (!(OVERDUE_REFRESH_MS > 0)) return;
+    overdueTimer = window.setInterval(function () {
+      refreshOverdueMarks();
+    }, OVERDUE_REFRESH_MS);
+    // Node 测试环境下避免定时器阻止进程退出
+    if (overdueTimer && typeof overdueTimer.unref === "function") overdueTimer.unref();
+  }
+
+  function stopOverdueRefresh() {
+    if (overdueTimer != null) {
+      window.clearInterval(overdueTimer);
+      overdueTimer = null;
+    }
+  }
+
   function pollTodos() {
     // 搜索态早退:保证 q 与 since 永不同时出现
     if (isSearching()) return;
@@ -560,6 +612,8 @@
       if (document.hidden) {
         stopPolling();
       } else if (isLoggedIn()) {
+        // 页面隐藏期间可能已跨过截止时间:恢复可见时立即就地补刷过期标记
+        refreshOverdueMarks();
         startPolling();
         pollTodos();
       }
@@ -777,7 +831,8 @@
 
   function createTodoItem(todo) {
     var li = document.createElement("li");
-    var overdue = core.isOverdue(todo, Date.now());
+    var badge = core.getDueBadge(todo, Date.now());
+    var overdue = !!badge && badge.overdue;
     li.className =
       "todo-item" +
       (todo.completed ? " is-completed" : "") +
@@ -825,17 +880,36 @@
     li.appendChild(del);
     li.appendChild(priority);
 
-    // 截止时间文案:仅在有截止时间时展示。DOM 顺序追加在末尾,
-    // 视觉位置由 CSS order 控制,避免影响其他按钮的既有顺序。
-    var dueAt = core.normalizeDueAt(todo.dueAt);
-    if (dueAt !== null) {
+    // 截止时间文案:仅在有可表示的截止时间时展示,避免非法/超范围值
+    // 被渲染成「截止 null」。DOM 顺序追加在末尾,视觉位置由 CSS order 控制。
+    if (badge) {
       var due = document.createElement("span");
       due.className = "todo-due";
-      due.textContent = "截止 " + core.formatDueAt(dueAt);
-      if (overdue) due.setAttribute("aria-label", "已过期");
+      due.textContent = "截止 " + badge.text;
+      due.setAttribute("aria-label", badge.ariaLabel);
       li.appendChild(due);
     }
     return li;
+  }
+
+  /**
+   * 就地同步某条待办的过期视觉状态(不重建 DOM):
+   *  - is-overdue 类
+   *  - 截止时间徽标的 aria-label(过期时同时播报「已过期」和具体时间)
+   * 供切换完成态、定时刷新与页面重新可见时复用。
+   */
+  function applyOverdueState(li, todo, now) {
+    if (!li || !todo) return false;
+    var overdue = core.isOverdue(todo, now);
+    li.classList.toggle("is-overdue", overdue);
+    var due = li.querySelector ? li.querySelector(".todo-due") : null;
+    if (due) {
+      var text = core.formatDueAt(todo.dueAt);
+      if (text !== null) {
+        due.setAttribute("aria-label", overdue ? "已过期,截止 " + text : "截止 " + text);
+      }
+    }
+    return overdue;
   }
 
   /** 仅当存在已完成项时,才显示并启用"清除已完成";搜索态隐藏以规避误删 */
@@ -1086,8 +1160,8 @@
     if (!toggled) return;
 
     li.classList.toggle("is-completed", toggled.completed);
-    // 完成态变化会影响「是否过期」的视觉标记,同步更新
-    li.classList.toggle("is-overdue", core.isOverdue(toggled, Date.now()));
+    // 完成态变化会影响「是否过期」的视觉标记与 aria-label,同步更新
+    applyOverdueState(li, toggled, Date.now());
     var checkbox = li.querySelector(".todo-checkbox");
     if (checkbox) {
       checkbox.checked = toggled.completed;
@@ -1290,10 +1364,14 @@
     // 切换到另一条待办时,先退出上一条的编辑态(不保存)
     if (editState && editState.id !== id) cancelEdit(findTodoItem(editState.id));
 
+    var initialDueValue = core.dueAtToInputValue(todos[idx].dueAt);
     editState = {
       id: id,
       value: todos[idx].text,
-      dueValue: core.dueAtToInputValue(todos[idx].dueAt),
+      dueValue: initialDueValue,
+      // 进入编辑态时的截止时间输入值;提交时用它判断用户是否真的改过,
+      // 避免仅进入编辑再失焦就把含秒/毫秒的 dueAt 截断到整分。
+      dueInitialValue: initialDueValue,
       selectionStart: null,
       selectionEnd: null,
       composing: false,
@@ -1304,8 +1382,13 @@
 
   /**
    * 保存编辑。
-   *  - 文本与截止时间都未变化(或文本为空白):数据不变,仅退出编辑态
-   *  - 任一字段变化:合并计算后持久化并重绘;截止时间留空表示清除
+   *  - 文本与截止时间都未改动时:数据不变,仅退出编辑态
+   *  - 文本为空白:不写文本,但仍允许提交用户实际修改过的截止时间
+   *  - 截止时间输入框留空且被用户改过:清除截止时间
+   *
+   * 关键点:是否写回截止时间以「输入值是否被用户实际修改」为准,
+   * 而不是把输入值重新解析后与 dueAt 比较 —— datetime-local 只有分钟精度,
+   * 后者会让「仅进入编辑再失焦」把含秒/毫秒的合法 dueAt 静默截断。
    */
   function commitEdit(li, id, editor) {
     // 已提交/取消(如 Enter 后又触发 blur)时直接忽略,避免重复保存
@@ -1319,14 +1402,34 @@
 
     var raw = editor ? editor.value : editState.value;
     var normalized = raw == null ? "" : String(raw).trim();
-    var dueRaw = editState.dueValue == null ? "" : String(editState.dueValue);
-    var nextDue = core.dueInputToDueAt(dueRaw);
+    var dueRaw = editState.dueValue == null ? "" : String(editState.dueValue).trim();
+    var initialDueRaw =
+      editState.dueInitialValue == null ? "" : String(editState.dueInitialValue).trim();
     var currentDue = core.normalizeDueAt(todos[idx].dueAt);
+    var dueInputChanged = dueRaw !== initialDueRaw;
+    var nextDue = currentDue;
+    var dueInvalid = false;
+    if (dueInputChanged) {
+      if (dueRaw === "") {
+        // 用户清空输入框:显式清除截止时间
+        nextDue = null;
+      } else {
+        nextDue = core.dueInputToDueAt(dueRaw);
+        if (nextDue === null) {
+          // 浏览器 datetime-local 一般不会产出非法值;若无法解析
+          // (如 DST 跳过的本地时间或超范围年份),保留原值而不是静默清除。
+          dueInvalid = true;
+          nextDue = currentDue;
+        }
+      }
+    }
+
     var textChanged = !!normalized && normalized !== todos[idx].text;
-    var dueChanged = nextDue !== currentDue;
+    var dueChanged = !dueInvalid && nextDue !== currentDue;
 
     if (!textChanged && !dueChanged) {
-      // 空白文本或未改动:不写入、不整表重绘,保持其他交互(如点击删除)可用
+      // 未改动(或文本空白且截止时间未变):不写入、不整表重绘,
+      // 保持其他交互(如点击删除)可用
       exitEditMode(li);
       return;
     }

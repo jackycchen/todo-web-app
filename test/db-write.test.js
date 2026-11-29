@@ -226,8 +226,35 @@ test("dueAt 读写一致:插入、保留、修改、清除与非法值归一化"
     });
     assert.equal(dirty.dueAt, null);
 
+    // 超出可往返上界(但仍在安全整数/Date 范围内)同样归一化为 NULL,
+    // 避免读取后渲染出「截止 null」或五位年份
+    const huge = store.insertTodo(userId, {
+      id: "d4",
+      text: "超范围截止",
+      completed: false,
+      dueAt: 253370764800000,
+      createdAt: 1003
+    });
+    assert.equal(huge.dueAt, null, "超出上界的值应归一化为 NULL");
+    assert.equal(
+      store.updateTodo(userId, "d2", { dueAt: 9_000_000_000_000_000 }).dueAt,
+      null,
+      "update 路径同样归一化"
+    );
+
+    // 上界本身是合法值
+    const maxDue = store.insertTodo(userId, {
+      id: "d5",
+      text: "上界截止",
+      completed: false,
+      dueAt: 253370764799999,
+      createdAt: 1004
+    });
+    assert.equal(maxDue.dueAt, 253370764799999);
+
     // 全量与增量读取都带 dueAt
     assert.equal(store.getTodos(userId).find((t) => t.id === "d2").dueAt, null);
+    assert.equal(store.getTodos(userId).find((t) => t.id === "d5").dueAt, 253370764799999);
     assert.ok(
       store.getChangedTodos(userId, 0).every((t) => "dueAt" in t),
       "增量结果同样包含 dueAt"

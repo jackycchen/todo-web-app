@@ -862,12 +862,19 @@ test("POST /api/todos 接受可选 dueAt,GET /api/todos 返回 dueAt", async () 
   assert.equal(zero.status, 201, "0 是合法的非负时间戳");
   assert.equal((await zero.json()).dueAt, 0);
 
+  // 上界本身合法(可被 datetime-local 以四位年份往返)
+  const maxDueAt = 253370764799999;
+  const atMax = await post("/api/todos", { text: "上界时间戳", dueAt: maxDueAt }, token);
+  assert.equal(atMax.status, 201);
+  assert.equal((await atMax.json()).dueAt, maxDueAt);
+
   const list = await (await get("/api/todos", token)).json();
   const byText = (text) => list.find((t) => t.text === text);
   assert.equal(byText("有截止时间").dueAt, dueAt);
   assert.equal(byText("无截止时间").dueAt, null);
   assert.equal(byText("显式 null").dueAt, null);
   assert.equal(byText("零时间戳").dueAt, 0);
+  assert.equal(byText("上界时间戳").dueAt, maxDueAt);
 
   // 增量接口同样返回 dueAt,便于多端同步
   const changes = await (await get("/api/todos?since=0", token)).json();
@@ -877,7 +884,17 @@ test("POST /api/todos 接受可选 dueAt,GET /api/todos 返回 dueAt", async () 
 test("POST /api/todos 的非法 dueAt 返回 400 且不写库", async () => {
   const token = await ensureUser("due_invalid_create", "secret1234567");
 
-  for (const bad of [-1, 1.5, "1700000000000", true, {}, [], Number.MAX_SAFE_INTEGER + 2]) {
+  for (const bad of [
+    -1,
+    1.5,
+    "1700000000000",
+    true,
+    {},
+    [],
+    253370764800000, // 刚超过可往返上界(年份会变成五位)
+    8_640_000_000_000_000, // Date 理论最大值,仍无法用 datetime-local 表示
+    Number.MAX_SAFE_INTEGER + 2
+  ]) {
     const res = await post("/api/todos", { text: "非法截止时间", dueAt: bad }, token);
     assert.equal(res.status, 400, `dueAt=${JSON.stringify(bad)} 应被拒绝`);
     const body = await res.json();
@@ -926,7 +943,16 @@ test("PATCH /api/todos/:id 的非法 dueAt 返回 400 且不改变数据", async
   const dueAt = Date.UTC(2030, 0, 1);
   const item = (await post("/api/todos", { text: "非法更新目标", dueAt }, token).then((r) => r.json()));
 
-  for (const bad of [-1, 2.5, "1700000000000", false, [], Number.MAX_SAFE_INTEGER + 2]) {
+  for (const bad of [
+    -1,
+    2.5,
+    "1700000000000",
+    false,
+    [],
+    253370764800000,
+    8_640_000_000_000_000,
+    Number.MAX_SAFE_INTEGER + 2
+  ]) {
     const res = await patch(`/api/todos/${item.id}`, { dueAt: bad }, token);
     assert.equal(res.status, 400, `dueAt=${JSON.stringify(bad)} 应被拒绝`);
   }

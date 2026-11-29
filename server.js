@@ -74,14 +74,15 @@ function parsePriority(value) {
 }
 
 /**
- * 校验截止时间:只接受非负安全整数毫秒时间戳,或 null(表示未设置/清除)。
- * 不接受字符串、小数、负数、Infinity,避免前端/客户端写入无法排序或
- * 超出 JS 精确表示范围的值。
+ * 校验截止时间:只接受 0 ~ DUE_AT_MAX 的整数毫秒时间戳,或 null
+ * (表示未设置/清除)。上界与 todo-core / lib/db 对齐到 datetime-local
+ * 可往返的四位年份范围,避免客户端写入无法表示、无法排序的值。
+ * 不接受字符串、小数、负数、Infinity 或超出范围的值。
  */
 function parseDueAt(value) {
   if (value === null) return { dueAt: null };
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    return { error: "dueAt 必须是毫秒时间戳(非负安全整数)或 null" };
+  if (!core.isValidDueAt(value)) {
+    return { error: core.DUE_AT_ERROR };
   }
   return { dueAt: value };
 }

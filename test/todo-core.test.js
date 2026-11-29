@@ -617,9 +617,10 @@ test("sanitizeItems 为缺失/非法 priority 的数据补默认「普通」", (
 
 /* ---------- 截止时间(dueAt) ---------- */
 
-test("normalizeDueAt 只接受非负安全整数毫秒,其余返回 null", () => {
+test("normalizeDueAt 只接受 0~DUE_AT_MAX 的整数毫秒,其余返回 null", () => {
   assert.equal(core.normalizeDueAt(0), 0);
   assert.equal(core.normalizeDueAt(1700000000000), 1700000000000);
+  assert.equal(core.normalizeDueAt(core.DUE_AT_MAX), core.DUE_AT_MAX, "上界本身合法");
 
   for (const bad of [
     -1,
@@ -632,10 +633,26 @@ test("normalizeDueAt 只接受非负安全整数毫秒,其余返回 null", () =>
     undefined,
     true,
     {},
+    core.DUE_AT_MAX + 1,
+    8_640_000_000_000_001, // 略微超出 Date 可表示上限
+    9_000_000_000_000_000, // 仍在安全整数内,但年份已到五位
+    Number.MAX_SAFE_INTEGER,
     Number.MAX_SAFE_INTEGER + 2
   ]) {
     assert.equal(core.normalizeDueAt(bad), null, `normalizeDueAt(${String(bad)}) 应为 null`);
   }
+});
+
+test("isValidDueAt 与 DUE_AT_MAX 边界一致", () => {
+  assert.equal(core.isValidDueAt(0), true);
+  assert.equal(core.isValidDueAt(core.DUE_AT_MAX), true);
+  assert.equal(core.isValidDueAt(core.DUE_AT_MAX + 1), false);
+  assert.equal(core.isValidDueAt(-1), false);
+  assert.equal(core.isValidDueAt(0.5), false);
+  assert.equal(core.isValidDueAt("0"), false);
+  assert.equal(core.isValidDueAt(null), false);
+  assert.match(core.DUE_AT_ERROR, /dueAt/);
+  assert.ok(core.DUE_AT_MAX < 8_640_000_000_000_000, "上界应落在 Date 可表示范围内");
 });
 
 test("isOverdue:未完成且 dueAt 严格早于 now 才算过期", () => {
@@ -777,4 +794,55 @@ test("formatDueAt / dueInputToDueAt / dueAtToInputValue 往返一致", () => {
   assert.equal(core.dueInputToDueAt("2024-02-30T10:00"), null, "不存在的日期应被拒绝");
   assert.equal(core.dueInputToDueAt("not-a-date"), null);
   assert.equal(core.dueInputToDueAt(123), null);
+});
+
+test("dueAt 往返对称:含秒/毫秒、年份上界与超范围值", () => {
+  // 含秒/毫秒的合法 dueAt:输入框只有分钟精度,往返只能落到整分
+  const withSeconds = new Date(2024, 0, 2, 3, 4, 5, 678).getTime();
+  assert.equal(core.dueAtToInputValue(withSeconds), "2024-01-02T03:04");
+  const minute = core.dueInputToDueAt("2024-01-02T03:04");
+  assert.equal(minute, new Date(2024, 0, 2, 3, 4, 0, 0).getTime());
+  assert.notEqual(minute, withSeconds, "分钟精度往返会丢弃秒/毫秒,调用方需据此判断是否改动");
+
+  // 上界:年份始终为四位,不会产生 Invalid Date 或五位年份
+  const maxText = core.formatDueAt(core.DUE_AT_MAX);
+  assert.match(maxText, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  const maxInput = core.dueAtToInputValue(core.DUE_AT_MAX);
+  assert.match(maxInput, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, "输入值年份必须是四位");
+  const roundTrip = core.dueInputToDueAt(maxInput);
+  assert.notEqual(roundTrip, null);
+  assert.ok(roundTrip <= core.DUE_AT_MAX, "往返后不得超过上界");
+
+  // 超范围值(仍在安全整数/Date 范围内)一律视为无截止时间,
+  // 不渲染「截止 null」,也不产生非法输入值
+  for (const huge of [
+    core.DUE_AT_MAX + 1,
+    8_640_000_000_000_001,
+    9_000_000_000_000_000
+  ]) {
+    assert.equal(core.normalizeDueAt(huge), null);
+    assert.equal(core.formatDueAt(huge), null);
+    assert.equal(core.dueAtToInputValue(huge), "");
+  }
+  assert.equal(core.formatDueAt(8_640_000_000_000_000), null);
+});
+
+test("getDueBadge:过期时无障碍标签同时包含「已过期」与具体时间", () => {
+  const due = new Date(2024, 0, 2, 3, 4).getTime();
+  const overdue = core.getDueBadge({ completed: false, dueAt: due }, due + 60_000);
+  assert.equal(overdue.text, "2024-01-02 03:04");
+  assert.equal(overdue.overdue, true);
+  assert.match(overdue.ariaLabel, /已过期/);
+  assert.match(overdue.ariaLabel, /2024-01-02 03:04/, "读屏也应听到具体截止时间");
+
+  const future = core.getDueBadge({ completed: false, dueAt: due }, due - 1);
+  assert.equal(future.overdue, false);
+  assert.equal(future.ariaLabel, "截止 2024-01-02 03:04");
+
+  const completed = core.getDueBadge({ completed: true, dueAt: due }, due + 60_000);
+  assert.equal(completed.overdue, false, "已完成不算过期");
+
+  assert.equal(core.getDueBadge({ completed: false, dueAt: null }), null);
+  assert.equal(core.getDueBadge({ completed: false, dueAt: core.DUE_AT_MAX + 1 }), null);
+  assert.equal(core.getDueBadge(null), null);
 });

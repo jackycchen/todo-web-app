@@ -54,14 +54,36 @@
   var DEFAULT_SORT_MODE = SORT_MODES.PRIORITY;
 
   /**
-   * 归一化截止时间:只接受「非负安全整数毫秒时间戳」。
-   * 字符串(含数字字符串)、小数、负数、NaN/Infinity、超出 2^53-1 的值
-   * 一律视为「没有截止时间」(null),避免非法值混入排序与持久化。
+   * 截止时间可表示范围上界:9999-01-01T00:00:00.000Z 的前 1 毫秒。
+   * 之所以不用 Date 的理论上限(8.64e15)或 2^53-1:datetime-local 输入
+   * 只接受四位年份,而 Date 会为更大的时间戳产生五位年份甚至 Invalid Date。
+   * 收紧到该上界后,任意时区下本地年份都落在 9998~9999,
+   * normalize -> format -> dueAtToInputValue -> dueInputToDueAt 全程对称,
+   * 不会渲染出「截止 null」或在未改动编辑时被静默截断/清空。
+   */
+  var DUE_AT_MAX = 253370764799999;
+
+  var DUE_AT_ERROR = "dueAt 必须是毫秒时间戳(0 到 " + DUE_AT_MAX + " 的整数)或 null";
+
+  /**
+   * 是否为合法的截止时间:非负整数毫秒,且不超过 DUE_AT_MAX。
+   * 不接受字符串(含数字字符串)、小数、负数、NaN/Infinity。
+   */
+  function isValidDueAt(value) {
+    return (
+      typeof value === "number" &&
+      Number.isSafeInteger(value) &&
+      value >= 0 &&
+      value <= DUE_AT_MAX
+    );
+  }
+
+  /**
+   * 归一化截止时间:合法值原样返回,其余一律视为「没有截止时间」(null),
+   * 避免非法值混入排序、格式化与持久化。
    */
   function normalizeDueAt(value) {
-    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-      ? value
-      : null;
+    return isValidDueAt(value) ? value : null;
   }
 
   /** 把任意输入归一化为合法优先级;非法/缺失一律视为「普通」 */
@@ -283,8 +305,12 @@
     if (value === null) return null;
     var date = new Date(value);
     if (!Number.isFinite(date.getTime())) return null;
+    var year = date.getFullYear();
+    // 防御性检查:合法范围内年份必为四位;无法用 datetime-local 表示时
+    // 宁可当作「没有截止时间」,也不要渲染出「截止 null」。
+    if (year < 0 || year > 9999) return null;
     return (
-      date.getFullYear() +
+      year +
       "-" +
       pad2(date.getMonth() + 1) +
       "-" +
@@ -294,6 +320,26 @@
       ":" +
       pad2(date.getMinutes())
     );
+  }
+
+  /**
+   * 截止时间徽标:渲染文案与无障碍标签的统一来源。
+   * 返回 { dueAt, overdue, text, ariaLabel } 或 null(无截止时间)。
+   * ariaLabel 同时包含「是否过期」和具体时间,避免读屏只听到「已过期」
+   * 而丢失截止时间信息。
+   */
+  function getDueBadge(todo, now) {
+    var dueAt = normalizeDueAt(todo && todo.dueAt);
+    if (dueAt === null) return null;
+    var text = formatDueAt(dueAt);
+    if (text === null) return null;
+    var overdue = isOverdue(todo, now);
+    return {
+      dueAt: dueAt,
+      overdue: overdue,
+      text: text,
+      ariaLabel: overdue ? "已过期,截止 " + text : "截止 " + text
+    };
   }
 
   /**
@@ -327,14 +373,21 @@
     return normalizeDueAt(date.getTime());
   }
 
-  /** 把毫秒时间戳转为 datetime-local 输入值(本地时间,分钟精度);无截止时间返回 "" */
+  /**
+   * 把毫秒时间戳转为 datetime-local 输入值(本地时间,分钟精度);无截止时间返回 ""。
+   * 输入框只有分钟精度,调用方必须以「输入值是否被用户实际修改」判断是否写回,
+   * 未改动时保留原始 dueAt(含秒/毫秒),避免静默精度丢失。
+   * DUE_AT_MAX 保证年份始终为四位;无法表示时返回 "" 而不是非法输入值。
+   */
   function dueAtToInputValue(dueAt) {
     var value = normalizeDueAt(dueAt);
     if (value === null) return "";
     var date = new Date(value);
     if (!Number.isFinite(date.getTime())) return "";
+    var year = date.getFullYear();
+    if (year < 0 || year > 9999) return "";
     return (
-      date.getFullYear() +
+      year +
       "-" +
       pad2(date.getMonth() + 1) +
       "-" +
@@ -492,6 +545,9 @@
     DEFAULT_SORT_ORDER: DEFAULT_SORT_ORDER,
     SORT_MODES: SORT_MODES,
     DEFAULT_SORT_MODE: DEFAULT_SORT_MODE,
+    DUE_AT_MAX: DUE_AT_MAX,
+    DUE_AT_ERROR: DUE_AT_ERROR,
+    isValidDueAt: isValidDueAt,
     normalizePriority: normalizePriority,
     normalizeDueAt: normalizeDueAt,
     generateId: generateId,
@@ -504,6 +560,7 @@
     setDueAt: setDueAt,
     isOverdue: isOverdue,
     formatDueAt: formatDueAt,
+    getDueBadge: getDueBadge,
     dueInputToDueAt: dueInputToDueAt,
     dueAtToInputValue: dueAtToInputValue,
     compareTodos: compareTodos,
