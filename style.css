@@ -45,6 +45,7 @@
     --border: #3a3f55;
     --danger: #ff7378;
     --danger-bg: #462b31;
+    --danger-text: #ffb4b6;
     --focus-ring: rgba(108, 139, 255, 0.25);
     --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
   }
