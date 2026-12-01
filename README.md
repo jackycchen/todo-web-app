@@ -129,7 +129,8 @@ npm start
 #### 写接口限流
 
 - **维度**:按**已鉴权用户**计数(`req.userId`),同一用户的
-  `POST /api/todos`、`PATCH /api/todos/:id`、`DELETE /api/todos/:id`
+  `POST /api/todos`、`POST /api/todos/:id/restore`、`PATCH /api/todos/:id`、
+  `DELETE /api/todos/:id`
   **共用一个桶**;不同用户互不影响。限流中间件位于鉴权之后,未携带
   有效会话的写请求仍然先返回 `401`,不会被限流掩盖。
 - **阈值**:默认 **60 次 / 60 秒**(滑动窗口),可用环境变量

@@ -161,6 +161,24 @@ test("POST / PATCH / DELETE 共用同一个桶", async () => {
   await assertRateLimited(await jsonRequest(mainBase, "DELETE", `/api/todos/${id}`, undefined, token));
 });
 
+test("撤销删除 POST /api/todos/:id/restore 也计入同一个写桶", async () => {
+  const token = await registerUser(mainBase, "wr_restore");
+
+  // 第 1 次 POST 建条目,第 2 次 DELETE,第 3 次 restore 仍应成功
+  const created = await postTodo(mainBase, token, "撤销限流");
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  assert.equal((await jsonRequest(mainBase, "DELETE", `/api/todos/${id}`, undefined, token)).status, 204);
+  assert.equal(
+    (await jsonRequest(mainBase, "POST", `/api/todos/${id}/restore`, {}, token)).status,
+    200,
+    "配额内 restore 应成功"
+  );
+
+  // 第 4 次写已被共用桶拦住
+  await assertRateLimited(await postTodo(mainBase, token));
+});
+
 test("失败写请求(400/404)同样计数,不能靠非法请求绕过限流", async () => {
   const token = await registerUser(mainBase, "wr_fail");
 

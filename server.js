@@ -107,7 +107,7 @@ const SESSION_COOKIE_NAME = "todo_sid";
 
 /**
  * 限流默认值:窗口 60s,登录同 IP+用户名 5 次失败,注册同 IP 10 次失败,
- * 写操作(已鉴权用户,POST/PATCH/DELETE /api/todos 合计)60 次。
+ * 写操作(已鉴权用户,POST/PATCH/DELETE /api/todos 与 restore 合计)60 次。
  */
 const RATE_LIMIT_DEFAULTS = Object.freeze({
   enabled: true,
@@ -346,7 +346,7 @@ function createApp(options = {}) {
   // 登录失败按「IP|用户名」计数,注册失败按 IP 计数
   const loginFailures = createFailureWindow({ windowMs: rateLimit.windowMs, now });
   const registrationFailures = createFailureWindow({ windowMs: rateLimit.windowMs, now });
-// 写操作按已鉴权用户计数,POST/PATCH/DELETE /api/todos 共用同一个桶
+// 写操作按已鉴权用户计数,POST/PATCH/DELETE /api/todos 与 restore 共用同一个桶
   const writeAttempts = createFailureWindow({ windowMs: rateLimit.windowMs, now });
   // 关闭状态由 startServer/setupGracefulShutdown 注入并共享,
   // 健康检查据此在排空期间返回 503,在途请求计数用于关闭日志。
@@ -413,6 +413,7 @@ function createApp(options = {}) {
    * 写接口限流(必须置于 auth 之后,因此未鉴权请求仍先返回 401)。
    * 已鉴权用户共用一个桶,GET 不接入。计数发生在校验请求体之前,
    * 所以 400/404/409 等失败写请求同样占用额度,避免靠非法请求绕过限流。
+   * 撤销删除(POST /api/todos/:id/restore)与新增/修改/删除共用同一个桶。
    */
   function rateLimitWrite(req, res, next) {
     if (!rateLimit.enabled) return next();
@@ -646,7 +647,7 @@ function createApp(options = {}) {
    *    条目保持墓碑状态(事务回滚)
    *  - 成功:200 返回完整的 rowToItem 形状(deleted=false,updatedAt 已刷新)
    */
-  app.post("/api/todos/:id/restore", auth, (req, res) => {
+  app.post("/api/todos/:id/restore", auth, rateLimitWrite, (req, res) => {
     let result;
     try {
       result = store.restoreTodo(req.userId, req.params.id);
