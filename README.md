@@ -59,17 +59,44 @@ npm start
 - **空状态引导**:无待办(或筛选无匹配)时展示插画与引导文案,可直接聚焦输入框添加第一条
 - **长列表分页**:超过 20 条时只渲染当前页,滚动到底部自动加载下一页,
   也可用「加载更多」按钮手动追加;分页大小可通过 `window.TODO_PAGE_SIZE` 调整
-- **优先级**:每条待办可设为「高 / 普通 / 低」,列表按优先级从高到低展示,
-  同级按创建时间升序;修改优先级会刷新 `updatedAt`,可同步到其他端
+- **优先级**:每条待办可设为「高 / 普通 / 低」,可切换到「高→低 / 低→高」按
+  优先级展示,同级按创建时间升序。修改优先级会刷新 `updatedAt`,可同步到其他端
+- **截止时间(可选)**:新增/编辑待办时可填写 `datetime-local` 截止时间,
+  渲染为「截止 YYYY-MM-DD HH:mm」;可切换到「截止时间」视图按截止时间升序排列
+  (无截止时间的排在最后);未完成且已过期的条目会加 `is-overdue` 样式
+  (颜色 + 加粗 + ⚠ 前缀),并在最长 30 秒内自动刷新过期标记(页面重新可见时
+  立即补刷);截止时间同样参与增量同步
+- **默认排序(创建时间)**:列表默认按 `createdAt` 从新到旧展示,最新创建的在最前;
+  同一时间按 `id` 升序兜底,保证首屏、分页与增量同步顺序稳定
 - **筛选标签**:「全部 / 进行中 / 已完成」三个标签可切换展示集合,选中态带
   `role="tab"` / `aria-selected` 等无障碍属性,并支持方向键切换
 - **实时计数**:筛选栏下方实时显示「还剩 N 项未完成」,随增删改与多端同步自动更新
 - **一键清除已完成**:仅删除已完成项(进行中项不受影响);首次点击进入二次确认,
   再次点击才执行,超时或数据变化会自动取消确认
+- **关键字搜索**:筛选工具栏内含搜索框(输入防抖 200ms,可用
+  `window.TODO_SEARCH_DEBOUNCE_MS` 覆盖),调用
+  `GET /api/todos?q=<关键字>`,与「全部 / 进行中 / 已完成」筛选按 AND 组合;
+  英文大小写不敏感,`%` / `_` 按字面量匹配。搜索期间暂停 `since` 增量轮询
+  (`q` 与 `since` 互斥),清空搜索框(或 Esc / 纯空白)会重新请求不带 `q` 的
+  全量列表并恢复轮询;搜索态下 `todos` 与同步快照由同一次响应原子替换,
+  新建/改名后不再命中的条目不会被误删。搜索态统计(总数/已完成/剩余)按当前
+  命中集口径展示,「清除已完成」也只清除命中且已完成的条目
 - 原有 pure-core 逻辑(`todo-core.js`)保持纯函数不变,仍可独立单元测试
 - **编辑待办**:双击待办文本进入编辑态(高亮显示),Enter 或失焦保存、Esc 取消;
   空白文本视为取消,不写回服务端;输入法组合期(如中文候选词)的回车不会误提交;
   轮询同步导致整表重绘时会保留编辑态与未提交的输入
+
+## 排序约定
+
+页面上待办列表**默认按 `createdAt` 从新到旧展示**(最新创建的在最前),排序区可切换
+「高→低」「低→高」「截止时间」三种视图,并可点「创建时间」回到默认视图。排序只在
+渲染期计算,不写回服务端:
+
+- `createdAt` 相同时按 `id` 升序兜底,保证刷新、重绘与轮询同步前后顺序稳定,
+  不重复、不跳位;已完成项沿用同一规则,不会被额外移到列表末尾。
+- 优先级仍可编辑并持久化;在优先级视图下修改后会按优先级立即重排。
+- REST API 仍按既有 SQL 规则(`ORDER BY priority DESC, created_at ASC`)返回数据,
+  页面加载后会按当前排序偏好在展示前重新排列。
 
 ## REST API
 
@@ -83,12 +110,23 @@ npm start
 | GET | `/api/me` | 获取当前登录用户(需鉴权) |
 | GET | `/api/todos` | 列出当前用户全部未删除待办(需鉴权) |
 | GET | `/api/todos?since=<ms>` | 增量拉取 `updatedAt > since` 的变更,含删除墓碑(需鉴权) |
-| POST | `/api/todos` | 新建待办,body `{ text, completed?, priority? }`(需鉴权) |
-| PATCH | `/api/todos/:id` | 更新待办,body `{ text?, completed?, priority? }`(需鉴权) |
+| POST | `/api/todos` | 新建待办,body `{ text, completed?, priority?, dueAt? }`(需鉴权) |
+| PATCH | `/api/todos/:id` | 更新待办,body `{ text?, completed?, priority?, dueAt? }`(需鉴权) |
 | DELETE | `/api/todos/:id` | 删除待办(软删除,需鉴权) |
 | POST | `/api/todos/:id/restore` | 撤销删除:恢复当前用户自己的墓碑(需鉴权)。不存在/他人 `404`;未删除 `409 code=NOT_DELETED`;恢复后超出配额 `409 code=TODO_QUOTA_EXCEEDED` |
 
-待办项数据结构:`{ id, text, completed, priority, createdAt, updatedAt, deleted }`。
+待办项数据结构:`{ id, text, completed, priority, dueAt, createdAt, updatedAt, deleted }`。
+
+截止时间 `dueAt` 为可空的毫秒时间戳:`null` 表示未设置。为避免写入
+`datetime-local` 无法往返表示的值,`POST` 与 `PATCH` 只接受
+**0 到 `253370764799999`(9999 年可往返范围)的整数毫秒**或 `null`,
+其余(字符串、小数、负数、超出该范围的数值等)返回 `400`:
+`{ error: "dueAt 必须是毫秒时间戳(0 到 253370764799999 的整数)或 null" }`,
+且不会写入数据。`PATCH` 中省略 `dueAt` 表示保持原值,显式传 `null` 才清除;
+编辑文本或切换完成态不会丢失已有的秒/毫秒精度。
+前端列表**默认按 `createdAt` 从新到旧**渲染,可通过排序区切换「高→低」「低→高」
+优先级视图或「截止时间」视图(无截止时间者排在最后);服务端 SQL 顺序仍为
+`ORDER BY priority DESC, created_at ASC`,存储顺序与既有优先级语义不变。
 
 撤销删除说明:删除是软删除(写入 `deleted=1` 墓碑),`POST /api/todos/:id/restore`
 把 `deleted` 置回 `0` 并刷新 `updatedAt`(进程内单调递增),条目因此会出现在
@@ -98,9 +136,10 @@ npm start
 控制(默认 5000ms),连续删除只保留最近一条的撤销入口。
 
 优先级 `priority` 取值为整数 `0`(低)/ `1`(普通)/ `2`(高),新待办默认 `1`。
-之所以用数值而不是字符串,是因为排序可以直接在 SQL 中完成
-(`ORDER BY priority DESC, created_at ASC`),也便于以后插入中间档位;
-非法值(字符串、小数、越界整数等)一律返回 400,不会被写入。
+数值便于存储并支持以后插入中间档位;接口沿用既有 SQL 排序
+(`ORDER BY priority DESC, created_at ASC`)以保持兼容,页面默认按创建时间倒序,
+也可切换为优先级或截止时间视图(见「排序约定」);非法值(字符串、小数、越界
+整数等)一律返回 400,不会被写入。
 
 服务端输入约束:
 
@@ -157,9 +196,10 @@ npm start
 - 删除采用 **soft delete tombstone**:数据库保留记录并置 `deleted = 1`,
   删除同样刷新 `updatedAt`。全量接口过滤墓碑,增量接口返回
   `deleted: true` 的条目,其他端据此移除本地项。
-- 旧数据库自动迁移:`ALTER TABLE` 新增 `updated_at` / `deleted` / `priority` 列,
-  旧记录 `updated_at` 回填为 `created_at`,`priority` 回填为 `1`(普通)。
-  因此迁移后未设置优先级的条目仍按 `created_at` 升序,原有列表观感不变。
+- 旧数据库自动迁移:`ALTER TABLE` 新增 `updated_at` / `deleted` / `priority` /
+  `due_at` 列,旧记录 `updated_at` 回填为 `created_at`,`priority` 回填为 `1`(普通),
+  `due_at` 保持 `NULL`(无截止时间)。因此迁移后未设置优先级的条目仍按
+  `created_at` 升序,原有列表观感不变。
 
 ### 会话生命周期
 
@@ -302,8 +342,8 @@ npm test
 | `todo.js` | DOM 渲染、事件绑定、认证流程;`loadTodos`/`saveTodos` 改为调用后端 API |
 | `server.js` | Express 后端:静态托管 + 认证 + 待办 CRUD,按用户隔离 |
 | `lib/db.js` | SQLite 持久化层(users / sessions / todos 三张表) |
-| `test/todo-core.test.js` | 核心逻辑单元测试 |
-| `test/api.test.js` | 后端 API 集成测试(含 updatedAt / since / 删除同步 / LWW) |
+| `test/todo-core.test.js` | 核心逻辑单元测试(含 dueAt 归一化 / 过期判断 / 排序) |
+| `test/api.test.js` | 后端 API 集成测试(含 updatedAt / since / 删除同步 / LWW / dueAt 校验) |
 | `test/api-client.test.js` | 前端 API 客户端单元测试(假 fetch) |
 | `test/frontend.test.js` | 前端端到端测试(DOM 轻量桩,含双端轮询同步) |
 | `test/migration.test.js` | 旧库迁移测试(ALTER TABLE + updatedAt 回填) |
@@ -311,7 +351,7 @@ npm test
 | `test/session.test.js` | 会话生命周期测试(过期 401 / 惰性删除 / 定时清理 / TTL 解析 / expires_at 迁移) |
 | `test/security.test.js` | 安全专项测试(登录/注册限流、密码强度、cookie 会话、安全响应头、CSP、健康检查) |
 | `test/rate-limit-write.test.js` | 写接口限流测试(按用户计数 / 跨方法共用桶 / 窗口恢复 / GET 不计数 / 401 优先 / env 覆盖与非法回退) |
-| `test/db-write.test.js` | 写路径事务测试(并发配额、withTx 回滚、busy_timeout) |
+| `test/db-write.test.js` | 写路径事务测试(并发配额、withTx 回滚、busy_timeout、dueAt 持久化) |
 | `test/shutdown.test.js` | 优雅关闭测试(SIGTERM 排空、关闭期健康检查 503、超时强制退出、重复信号) |
 
 push 验证 2026-10-16

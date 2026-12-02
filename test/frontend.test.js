@@ -13,6 +13,7 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const { startServer } = require("../server.js");
+const core = require("../todo-core.js");
 
 const tmpDb = path.join(os.tmpdir(), `todo-frontend-${process.pid}-${Date.now()}.db`);
 let server;
@@ -161,6 +162,8 @@ const INITIAL_HIDDEN = {
   "auth-error": true,
   "empty-state": true,
   "clear-status": true,
+"todo-due-error": true,
+  "search-clear-btn": true,
 };
 
 const elements = {};
@@ -181,7 +184,7 @@ const filterBtns = ["all", "active", "completed"].map((f) => {
   b.dataset.filter = f;
   return b;
 });
-const sortBtns = ["desc", "asc"].map((s) => {
+const sortBtns = ["desc", "asc", "due", "created"].map((s) => {
   const b = createElement("button");
   b.dataset.sort = s;
   return b;
@@ -242,6 +245,13 @@ function cookieHeader() {
   return [...cookieJar].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
+/**
+ * 在途 fetch 计数:flush/flushLong 依据它做条件等待,替代固定延时。
+ * installCookieAwareFetch 在发起请求前 +1,响应(成功或失败)后 finally -1。
+ */
+let inflightRequests = 0;
+const INFLIGHT_WAIT_TIMEOUT_MS = 5000;
+
 function installCookieAwareFetch() {
   const realFetch = global.fetch;
   global.fetch = async (input, init = {}) => {
@@ -250,9 +260,14 @@ function installCookieAwareFetch() {
       const cookie = cookieHeader();
       if (cookie) headers.set("cookie", cookie);
     }
-    const res = await realFetch(input, { ...init, headers });
-    for (const setCookie of res.headers.getSetCookie()) applySetCookie(setCookie);
-    return res;
+    inflightRequests += 1;
+    try {
+      const res = await realFetch(input, { ...init, headers });
+      for (const setCookie of res.headers.getSetCookie()) applySetCookie(setCookie);
+      return res;
+    } finally {
+      inflightRequests -= 1;
+    }
   };
 }
 
@@ -272,6 +287,7 @@ before(async () => {
   global.localStorage = localStorageShim;
   global.window.TODO_API_BASE = base;
   global.window.TODO_POLL_INTERVAL_MS = 150; // 测试中缩短轮询间隔
+  global.window.TODO_OVERDUE_REFRESH_MS = 25; // 缩短过期标记刷新间隔,便于断言自动翻转
   global.window.TODO_SEARCH_DEBOUNCE_MS = 0; // 关闭搜索防抖:输入即检索,断言更确定
   global.window.localStorage = localStorageShim;
   global.window.matchMedia = () => ({ matches: false });
@@ -297,7 +313,41 @@ after(async () => {
   }
 });
 
-const flush = () => new Promise((r) => setTimeout(r, 120));
+/**
+ * 条件等待:轮询在途 fetch 计数,直到它归零并连续保持空闲一小段时间再返回。
+ * 连续空闲窗口用于覆盖「一个响应回调里再发起下一个请求」的串行链路
+ * (如 保存 -> 写后重新检索、连续删除的串行队列),避免在两次请求的间隙提前返回。
+ * 最外层保留 5s 有界超时,异常情况下不会挂起。
+ */
+async function settleInflight(quietMs) {
+  const deadline = Date.now() + INFLIGHT_WAIT_TIMEOUT_MS;
+  let idleSince = null;
+  while (Date.now() < deadline) {
+    if (inflightRequests === 0) {
+      if (idleSince == null) idleSince = Date.now();
+      else if (Date.now() - idleSince >= quietMs) break;
+    } else {
+      idleSince = null;
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  // 收尾:让出若干轮宏任务/微任务,确保最后一批响应回调与渲染落地
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+const flush = () => settleInflight(60);
+
+/** 轮询等待某个条件成立,避免依赖固定延时导致用例在繁忙环境下偶发失败 */
+async function waitFor(predicate, message = "等待条件超时", timeoutMs = 4000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.fail(message);
+}
 
 // ---------- 页面交互辅助 ----------
 function fillInput(id, value) {
@@ -339,8 +389,8 @@ async function recordFetch(fn) {
   return calls;
 }
 
-/** 搜索涉及「保存 -> 重新检索」的串行请求,等待时间放宽一些 */
-const flushLong = () => new Promise((r) => setTimeout(r, 300));
+/** 搜索涉及「保存 -> 重新检索」的串行请求,空闲窗口放宽一些 */
+const flushLong = () => settleInflight(120);
 
 function clickTab(index) {
   authTabs[index].handlers.click[0]();
@@ -392,6 +442,102 @@ async function registerAndSeed(username, texts) {
   }
 }
 
+/** 按 Esc 键清除搜索 */
+function escapeSearch() {
+  const el = getElement("todo-search");
+  el.handlers.keydown[0]({ key: "Escape", preventDefault() {} });
+}
+
+/** 在搜索框按回车;返回是否被 preventDefault(应吞掉回车避免提交外层表单) */
+function pressSearchEnter() {
+  let prevented = false;
+  getElement("todo-search").handlers.keydown[0]({
+    key: "Enter",
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  return prevented;
+}
+
+/** 等待超过默认 250ms 搜索防抖 */
+const waitSearch = (ms = 400) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 通过 API 创建独立用户与种子数据,再经页面登录一次性加载。
+ * 相比「注册后逐条通过表单新增」,少了一次 loadTodos 与本地新增的竞态,
+ * 让搜索用例只依赖可观测的渲染结果。
+ */
+async function seedUser(username, texts) {
+  const password = "secret1234567";
+  const reg = await fetch(`${base}/api/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  assert.equal(reg.status, 201, `API 注册 ${username} 应成功`);
+
+  for (const text of texts) {
+    const res = await fetch(`${base}/api/todos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    assert.equal(res.status, 201);
+  }
+
+  clickTab(0);
+  fillInput("login-username", username);
+  fillInput("login-password", password);
+  submitForm("login-form");
+
+  // 默认视图按创建时间倒序:第一页是最后创建的 20 条
+  const expectedPage = texts.slice().reverse().slice(0, Math.min(20, texts.length));
+  await waitFor(() => {
+    if (getElement("current-user").textContent !== username) return false;
+    const shown = renderedItems().map((i) => i.text);
+    return (
+      shown.length === expectedPage.length &&
+      shown.every((text, i) => text === expectedPage[i])
+    );
+  }, `用户 ${username} 的待办应在登录后渲染`);
+}
+
+/** 包一层 fetch,记录期间发出的请求 URL(用于验证 q/since 互斥) */
+function recordRequests() {
+  const realFetch = global.fetch;
+  const urls = [];
+  global.fetch = function (url, opts) {
+    urls.push(String(url));
+    return realFetch(url, opts);
+  };
+  return {
+    urls,
+    restore() {
+      global.fetch = realFetch;
+    },
+  };
+}
+
+/** 记录所有请求 URL,用于验证 q / since 互斥与"清空不发请求" */
+function recordFetchUrls() {
+  const realFetch = global.fetch;
+  const urls = [];
+  global.fetch = function (url, opts) {
+    urls.push(String(url));
+    return realFetch(url, opts);
+  };
+  return {
+    urls,
+    restore() {
+      global.fetch = realFetch;
+    },
+    qRequests() {
+      return urls.filter((u) => u.includes("/api/todos?") && u.includes("q="));
+    },
+  };
+}
+
 /** 双击第 index 条待办的文本,返回列表项与编辑输入框 */
 function startEditing(index) {
   const list = getElement("todo-list");
@@ -441,8 +587,8 @@ test("前端端到端:注册/增删改/登出/重新登录/用户隔离", async 
 
   let items = renderedItems();
   assert.equal(items.length, 2);
-  assert.equal(items[0].text, "给前端接入后端 API");
-  assert.equal(items[1].text, "验证多用户隔离");
+  assert.equal(items[0].text, "验证多用户隔离", "默认按 createdAt 降序,最新创建的在最前");
+  assert.equal(items[1].text, "给前端接入后端 API");
   assert.equal(getElement("stats-total").textContent, "2");
   assert.equal(getElement("stats-completed").textContent, "0");
   assert.equal(getElement("remaining-count-number").textContent, "2");
@@ -459,12 +605,12 @@ test("前端端到端:注册/增删改/登出/重新登录/用户隔离", async 
   assert.equal(getElement("stats-completed").textContent, "1");
   assert.equal(getElement("remaining-count-number").textContent, "1");
 
-  // ---------- 删除第二条 ----------
+  // ---------- 删除第二条(较旧的一条) ----------
   clickDelete(1);
   await flush();
   items = renderedItems();
   assert.equal(items.length, 1);
-  assert.equal(items[0].text, "给前端接入后端 API");
+  assert.equal(items[0].text, "验证多用户隔离");
   assert.equal(getElement("stats-total").textContent, "1");
   assert.equal(getElement("remaining-count-number").textContent, "0");
 
@@ -493,7 +639,7 @@ test("前端端到端:注册/增删改/登出/重新登录/用户隔离", async 
   assert.equal(getElement("app-view").hidden, false);
   items = renderedItems();
   assert.equal(items.length, 1);
-  assert.equal(items[0].text, "给前端接入后端 API");
+  assert.equal(items[0].text, "验证多用户隔离");
   assert.equal(items[0].completed, true);
 
   // ---------- 注册 dave,数据互相隔离 ----------
@@ -684,6 +830,9 @@ test("筛选标签 / 实时计数 / 一键清除已完成", async () => {
   assert.equal(getElement("app-view").hidden, false);
   assert.equal(getElement("current-user").textContent, "grace");
 
+  // 本用例的索引假设基于「创建时间」倒序视图,显式切换以消除前序用例影响
+  sortBtns[3].handlers.click[0]();
+
   // 空列表:未完成计数为 0,清除按钮禁用
   assert.equal(getElement("remaining-count-number").textContent, "0");
   assert.equal(getElement("clear-completed-btn").disabled, true);
@@ -715,8 +864,8 @@ test("筛选标签 / 实时计数 / 一键清除已完成", async () => {
   filterBtns[1].handlers.keydown[0]({ key: "ArrowLeft", preventDefault() {} });
   assert.equal(filterBtns[0].getAttribute("aria-selected"), "true");
 
-  // 完成任务 A(全部视图下第 0 条),计数实时更新
-  clickCheckbox(0);
+  // 完成任务 A(全部视图下最新创建的在最前,故 A 是第 3 条 / 索引 2),计数实时更新
+  clickCheckbox(2);
   await flush();
   assert.equal(getElement("remaining-count-number").textContent, "2");
   assert.equal(getElement("stats-completed").textContent, "1");
@@ -730,10 +879,10 @@ test("筛选标签 / 实时计数 / 一键清除已完成", async () => {
   assert.deepEqual(renderedItems().map((i) => i.text), ["任务 A"]);
   assert.equal(getElement("remaining-count-number").textContent, "2", "计数为全局口径,不随筛选收窄");
 
-  // 切到「进行中」:只显示 B、C
+  // 切到「进行中」:只显示 B、C,仍按 createdAt 降序
   filterBtns[1].handlers.click[0]();
   assert.equal(filterBtns[1].getAttribute("aria-selected"), "true");
-  assert.deepEqual(renderedItems().map((i) => i.text), ["任务 B", "任务 C"]);
+  assert.deepEqual(renderedItems().map((i) => i.text), ["任务 C", "任务 B"]);
   assert.equal(getElement("remaining-count-number").textContent, "2");
 
   filterBtns[0].handlers.click[0](); // 回到「全部」
@@ -782,9 +931,10 @@ test("筛选标签 / 实时计数 / 一键清除已完成", async () => {
 
 test("双击编辑:失焦(点击别处)自动保存而不是丢弃", async () => {
   await registerAndSeed("henry", ["失焦前", "保持不变"]);
-  assert.deepEqual(renderedItems().map((i) => i.text), ["失焦前", "保持不变"]);
+  // 默认 createdAt 降序:较新的「保持不变」在前,「失焦前」在后
+  assert.deepEqual(renderedItems().map((i) => i.text), ["保持不变", "失焦前"]);
 
-  const { li, editor } = startEditing(0);
+  const { li, editor } = startEditing(1);
   assert.ok(editor, "双击文本后应出现编辑输入框");
   assert.equal(li.classList.contains("is-editing"), true);
   assert.equal(editor.value, "失焦前");
@@ -795,8 +945,8 @@ test("双击编辑:失焦(点击别处)自动保存而不是丢弃", async () =>
   editor.handlers.blur[0]({});
   await flush();
 
-  assert.deepEqual(renderedItems().map((i) => i.text), ["失焦后", "保持不变"]);
-  assert.equal(getElement("todo-list").children[0].classList.contains("is-editing"), false);
+  assert.deepEqual(renderedItems().map((i) => i.text), ["保持不变", "失焦后"]);
+  assert.equal(getElement("todo-list").children[1].classList.contains("is-editing"), false);
 
   const serverList = await (await fetch(`${base}/api/todos`)).json();
   assert.ok(
@@ -889,7 +1039,8 @@ test("双击编辑:输入法组合期回车不提交,确认候选词后再回车
 test("双击编辑:轮询整表重绘后仍保留编辑态与未提交输入", async () => {
   await registerAndSeed("judy", ["编辑中的任务", "远端会变的任务"]);
 
-  const { editor } = startEditing(0);
+  // createdAt 降序:「远端会变的任务」在前(索引 0),编辑较旧的那条(索引 1)
+  const { editor } = startEditing(1);
   editor.value = "尚未提交的输入";
   editor.handlers.input[0]({});
 
@@ -908,17 +1059,17 @@ test("双击编辑:轮询整表重绘后仍保留编辑态与未提交输入", a
   await new Promise((r) => setTimeout(r, 600));
 
   const list = getElement("todo-list");
-  const editedLi = list.children[0];
-  const restored = editingEditor(0);
+  const editedLi = list.children[1];
+  const restored = editingEditor(1);
   assert.ok(restored, "轮询重绘后编辑输入框应被恢复");
   assert.equal(editedLi.classList.contains("is-editing"), true, "应仍处于编辑态");
   assert.equal(restored.value, "尚未提交的输入", "未提交的输入不应丢失");
-  assert.equal(list.children[1].children[0].checked, true, "远端变更应已同步并重绘");
+  assert.equal(list.children[0].children[0].checked, true, "远端变更应已同步并重绘");
 
   // 失焦保存:轮询期间保留的内容正常提交
   restored.handlers.blur[0]({});
   await flush();
-  assert.deepEqual(renderedItems()[0].text, "尚未提交的输入");
+  assert.deepEqual(renderedItems()[1].text, "尚未提交的输入");
 
   const after = await (await fetch(`${base}/api/todos`)).json();
   assert.ok(after.some((t) => t.text === "尚未提交的输入"), "编辑内容应写入服务端");
@@ -927,7 +1078,7 @@ test("双击编辑:轮询整表重绘后仍保留编辑态与未提交输入", a
 
 /* ---------- 优先级与排序 ---------- */
 
-test("优先级:前端修改后立即重排,刷新后仍然生效", async () => {
+test("优先级:可编辑并持久化,但不影响列表顺序", async () => {
   // 注册独立用户 henry2,避免与其他用例已注册的用户重名
   clickTab(1);
   fillInput("register-username", "henry2");
@@ -945,31 +1096,30 @@ test("优先级:前端修改后立即重排,刷新后仍然生效", async () => 
 
   assert.deepEqual(
     renderedItems().map((i) => i.text),
-    ["普通 A", "普通 B"],
-    "默认同为「普通」时按创建顺序"
+    ["普通 B", "普通 A"],
+    "默认按 createdAt 降序,最新创建的在最前"
   );
 
-  // 把第二条设为「高」:本地立即排到最前
-  changePriority(1, 2);
+  // 把最前的「普通 B」设为「高」:优先级可编辑,但不应改变展示顺序
+  changePriority(0, 2);
   await new Promise((r) => setTimeout(r, 300));
 
   assert.deepEqual(
     renderedItems().map((i) => i.text),
     ["普通 B", "普通 A"],
-    "高优先级立即排到最前"
+    "修改优先级不改变列表顺序"
   );
 
-  // 服务端已持久化优先级,并按新顺序返回
+  // 服务端已持久化优先级
   const serverList = await (await fetch(`${base}/api/todos`)).json();
-  assert.deepEqual(
-    serverList.map((t) => ({ text: t.text, priority: t.priority })),
-    [
-      { text: "普通 B", priority: 2 },
-      { text: "普通 A", priority: 1 }
-    ]
-  );
+  const priorityByText = {};
+  serverList.forEach((t) => {
+    priorityByText[t.text] = t.priority;
+  });
+  assert.equal(priorityByText["普通 B"], 2);
+  assert.equal(priorityByText["普通 A"], 1);
 
-  // 模拟刷新页面:登出后重新登录,顺序仍由服务端决定
+  // 模拟刷新页面:登出后重新登录,顺序仍按 createdAt 降序
   getElement("logout-btn").handlers.click[0]();
   await flush();
   clickTab(0);
@@ -981,11 +1131,11 @@ test("优先级:前端修改后立即重排,刷新后仍然生效", async () => 
   assert.deepEqual(
     renderedItems().map((i) => i.text),
     ["普通 B", "普通 A"],
-    "刷新后优先级排序仍然生效"
+    "刷新后仍按 createdAt 降序,与优先级无关"
   );
 });
 
-test("保存后按服务端确认的 createdAt 重排,避免刷新前后顺序跳变", async () => {
+test("保存后按服务端确认的 createdAt 重排,最新创建的在最前", async () => {
   // 上一个用例结束时登录的是 henry2,先登出并注册独立用户
   getElement("logout-btn").handlers.click[0]();
   await flush();
@@ -999,6 +1149,7 @@ test("保存后按服务端确认的 createdAt 重排,避免刷新前后顺序�
   let createIndex = 0;
   // 模拟服务端处理顺序与本地提交顺序相反:先提交的拿到更大的 createdAt。
   // 客户端必须以服务端确认值为准重排,否则刷新后会看到另一种顺序。
+  // 按默认规则(createdAt DESC),较大的 createdAt 应显示在最前。
   const serverCreatedAt = [2000, 1000];
   global.fetch = function (url, opts) {
     return realFetch(url, opts).then(function (res) {
@@ -1026,8 +1177,8 @@ test("保存后按服务端确认的 createdAt 重排,避免刷新前后顺序�
 
     assert.deepEqual(
       renderedItems().map((i) => i.text),
-      ["后创建的", "先创建的"],
-      "本地顺序应与服务端确认的 createdAt 排序一致"
+      ["先创建的", "后创建的"],
+      "本地顺序应与服务端确认的 createdAt 降序一致"
     );
   } finally {
     global.fetch = realFetch;
@@ -1043,7 +1194,8 @@ test("排序切换:高→低 / 低→高 只改变渲染顺序,不写入服务�
   fillInput("register-password", "secret1234567");
   submitForm("register-form");
   await flush();
-
+  // 本用例验证优先级方向按钮,先显式切到「高→低」视图
+  sortBtns[0].handlers.click[0]();
   for (const text of ["甲", "乙", "丙"]) {
     fillInput("todo-input", text);
     submitForm("todo-form");
@@ -1282,6 +1434,9 @@ test("搜索 × 排序组合:搜索结果同样跟随排序方向,且切排序�
 
   await registerAndSeed("leo", ["买牛奶", "买面包", "买豆浆"]);
 
+  // 本用例验证优先级方向,先显式切到「高→低」视图
+  sortBtns[0].handlers.click[0]();
+
   // 三个条目给成互不相同的优先级,排序结果不再依赖 createdAt:
   // 买牛奶=高(2) / 买面包=普通(1) / 买豆浆=低(0)
   const indexOf = (text) => renderedItems().findIndex((i) => i.text === text);
@@ -1344,9 +1499,355 @@ test("搜索 × 排序组合:搜索结果同样跟随排序方向,且切排序�
     "退出搜索后普通列表应保持当前排序方向"
   );
 
-  // 复原为默认 desc,避免影响后续用例
-  sortBtns[0].handlers.click[0]();
-  assert.equal(sortBtns[0].getAttribute("aria-pressed"), "true");
+  // 复原为默认视图(按截止时间升序),避免影响后续用例
+  sortBtns[2].handlers.click[0]();
+  assert.equal(sortBtns[2].getAttribute("aria-pressed"), "true");
+});
+
+/* ---------- 截止时间(dueAt) ---------- */
+
+test("截止时间:新增填写、过期标记、按截止时间排序、完成与编辑清除", async () => {
+  // DOM 桩不解析 index.html,截止时间输入与排序入口只能静态断言
+  const indexHtml = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  assert.match(indexHtml, /type="datetime-local"/, "新增表单应包含 datetime-local 输入");
+  assert.match(indexHtml, /id="todo-due-input"/);
+  assert.match(indexHtml, /data-sort="due"/, "排序区应包含截止时间排序按钮");
+  assert.ok(
+    indexHtml.indexOf('id="todo-input"') < indexHtml.indexOf('id="todo-due-input"'),
+    "截止时间输入应位于新增表单内"
+  );
+  // 静态结构:默认选中「创建时间」视图,截止时间是显式可选项
+  const createdSortTag = /<button[^>]*data-sort="created"[^>]*>/.exec(indexHtml);
+  assert.ok(createdSortTag, "应存在创建时间排序按钮");
+  assert.match(createdSortTag[0], /is-active/, "创建时间排序应为默认选中");
+  assert.match(createdSortTag[0], /aria-pressed="true"/);
+  const dueSortTag = /<button[^>]*data-sort="due"[^>]*>/.exec(indexHtml);
+  assert.doesNotMatch(dueSortTag[0], /is-active/, "截止时间按钮不再是初始选中");
+
+  clickTab(1);
+  fillInput("register-username", "mia");
+  fillInput("register-password", "secret1234567");
+  submitForm("register-form");
+  await flush();
+  assert.equal(getElement("app-view").hidden, false);
+
+  // 明确切到「截止时间」视图,确保本用例的顺序断言与视图偏好无关
+  sortBtns[2].handlers.click[0]();
+
+  const now = Date.now();
+  const pastDue = core.dueAtToInputValue(now - 2 * 60 * 60 * 1000);
+  const laterDue = core.dueAtToInputValue(now + 48 * 60 * 60 * 1000);
+
+  fillInput("todo-input", "无截止");
+  submitForm("todo-form");
+  await flush();
+
+  fillInput("todo-input", "较晚截止");
+  fillInput("todo-due-input", laterDue);
+  submitForm("todo-form");
+  await flush();
+
+  fillInput("todo-input", "已过期");
+  fillInput("todo-due-input", pastDue);
+  submitForm("todo-form");
+  await flushLong();
+
+  assert.equal(getElement("todo-due-input").value, "", "提交后截止时间输入应被清空");
+
+  let serverList = await (await fetch(`${base}/api/todos`)).json();
+  const dueOf = (text) => serverList.find((t) => t.text === text).dueAt;
+  assert.equal(dueOf("无截止"), null);
+  assert.ok(dueOf("较晚截止") > now, "未来截止时间应被持久化");
+  assert.ok(dueOf("已过期") < now, "过去的截止时间应被持久化");
+
+  // 默认按截止时间升序:已过期(最早)-> 较晚 -> 无截止(排最后)
+  assert.deepEqual(renderedItems().map((i) => i.text), ["已过期", "较晚截止", "无截止"]);
+
+  const list = getElement("todo-list");
+  const overdueLi = list.children.find((li) => li.children[1].textContent === "已过期");
+  assert.ok(overdueLi, "应渲染已过期条目");
+  assert.equal(overdueLi.classList.contains("is-overdue"), true, "未完成且过期应标记 is-overdue");
+  const dueBadge = overdueLi.children.find((c) => c.classList.contains("todo-due"));
+  assert.ok(dueBadge, "应展示截止时间文案");
+  assert.match(dueBadge.textContent, /^截止 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.match(dueBadge.getAttribute("aria-label"), /已过期/, "读屏应听到过期状态");
+  assert.match(
+    dueBadge.getAttribute("aria-label"),
+    /截止 \d{4}-\d{2}-\d{2} \d{2}:\d{2}/,
+    "读屏也应听到具体截止时间,而不是只有「已过期」"
+  );
+
+  const normalLi = list.children.find((li) => li.children[1].textContent === "无截止");
+  assert.equal(normalLi.classList.contains("is-overdue"), false);
+  assert.equal(
+    normalLi.children.some((c) => c.classList.contains("todo-due")),
+    false,
+    "无截止时间不渲染文案"
+  );
+  const laterLi = list.children.find((li) => li.children[1].textContent === "较晚截止");
+  assert.equal(laterLi.classList.contains("is-overdue"), false, "未到期不标记过期");
+
+  // 截止时间排序已是默认视图,再次点击应幂等:顺序不变
+  sortBtns[2].handlers.click[0]();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["已过期", "较晚截止", "无截止"]);
+  assert.equal(sortBtns[2].getAttribute("aria-pressed"), "true");
+  assert.equal(sortBtns[0].getAttribute("aria-pressed"), "false");
+  assert.equal(sortBtns[1].getAttribute("aria-pressed"), "false");
+  assert.equal(sortBtns[2].classList.contains("is-active"), true);
+
+  // 排序只是视图偏好:服务端顺序仍是 priority DESC, createdAt ASC
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.deepEqual(serverList.map((t) => t.text), ["无截止", "较晚截止", "已过期"]);
+
+  // 完成过期项:is-overdue 立即取消,但截止时间文案保留
+  clickCheckbox(0);
+  await flush();
+  const toggledLi = getElement("todo-list").children[0];
+  assert.equal(toggledLi.classList.contains("is-completed"), true);
+  assert.equal(toggledLi.classList.contains("is-overdue"), false, "已完成不应再标记过期");
+  const toggledDue = toggledLi.children.find((c) => c.classList.contains("todo-due"));
+  assert.ok(toggledDue);
+  assert.doesNotMatch(
+    toggledDue.getAttribute("aria-label"),
+    /已过期/,
+    "完成后应清除过期的无障碍标签"
+  );
+
+  // 编辑「较晚截止」并把截止时间清空 -> 从服务端清除,按 due 排序落到末尾
+  const laterIndex = renderedItems().findIndex((i) => i.text === "较晚截止");
+  const editing = startEditing(laterIndex);
+  const dueEditor = editing.li.children.find((c) => c.classList.contains("todo-edit-due"));
+  assert.ok(dueEditor, "编辑态应出现截止时间输入框");
+  assert.equal(dueEditor.value, laterDue, "编辑框应回填当前截止时间");
+  dueEditor.value = "";
+  dueEditor.handlers.input[0]({});
+  editing.editor.handlers.blur[0]({});
+  await flushLong();
+
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.equal(
+    serverList.find((t) => t.text === "较晚截止").dueAt,
+    null,
+    "编辑时留空应清除截止时间"
+  );
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["已过期", "无截止", "较晚截止"],
+    "无截止时间的两条按创建顺序排在末尾"
+  );
+
+  // 再给「无截止」补上截止时间:回车提交,立即持久化并重排
+  const noneIndex = renderedItems().findIndex((i) => i.text === "无截止");
+  const second = startEditing(noneIndex);
+  const secondDue = second.li.children.find((c) => c.classList.contains("todo-edit-due"));
+  assert.equal(secondDue.value, "", "无截止时间时编辑框为空");
+  secondDue.value = laterDue;
+  secondDue.handlers.input[0]({});
+  secondDue.handlers.keydown[0]({ key: "Enter", preventDefault() {} });
+  await flushLong();
+
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.ok(serverList.find((t) => t.text === "无截止").dueAt > now, "编辑应写入截止时间");
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["已过期", "无截止", "较晚截止"],
+    "有截止时间的条目按时间升序排在前,无截止的排最后"
+  );
+});
+
+/** 用同一账号的 Bearer token 直接写接口(绕过分钟精度的 datetime-local 输入) */
+async function loginToken(username) {
+  const res = await fetch(`${base}/api/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password: "secret1234567" }),
+  });
+  assert.equal(res.status, 200);
+  return (await res.json()).token;
+}
+
+test("截止时间:仅进入编辑再失焦 / 只改文本都不会截断含秒毫秒的 dueAt", async () => {
+  getElement("logout-btn").handlers.click[0]();
+  await flush();
+  await registerAndSeed("nina", []);
+  const token = await loginToken("nina");
+
+  // datetime-local 只有分钟精度,含秒/毫秒的 dueAt 只能通过 API 写入,
+  // 正是「未改动编辑导致静默截断」问题的高危输入。
+  const precise = Date.now() + 60 * 60 * 1000 + 12_345;
+  const created = await fetch(`${base}/api/todos`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    body: JSON.stringify({ text: "精确截止", dueAt: precise }),
+  });
+  assert.equal(created.status, 201);
+  await new Promise((r) => setTimeout(r, 400)); // 等待轮询把远端新增同步到本端
+  assert.deepEqual(renderedItems().map((i) => i.text), ["精确截止"]);
+
+  // 1) 仅进入编辑再失焦:不应产生任何写入
+  const noopCalls = await recordFetch(async () => {
+    const { li, editor } = startEditing(0);
+    const dueEditor = li.children.find((c) => c.classList.contains("todo-edit-due"));
+    assert.equal(
+      dueEditor.value,
+      core.dueAtToInputValue(precise),
+      "编辑框按分钟精度回填,但底层 dueAt 仍是精确值"
+    );
+    editor.handlers.blur[0]({});
+    await flushLong();
+  });
+  assert.equal(
+    noopCalls.filter((u) => /\/api\/todos\/[^?]+$/.test(u.split("?")[0])).length,
+    0,
+    "未改动的编辑不应发出 PATCH"
+  );
+
+  // 2) 只改文本:dueAt 仍保持原始秒/毫秒精度,不被截断到整分
+  const { editor } = startEditing(0);
+  editor.value = "精确截止-改名";
+  editor.handlers.input[0]();
+  editor.handlers.blur[0]({});
+  await flushLong();
+
+  const serverList = await (
+    await fetch(`${base}/api/todos`, { headers: { Authorization: "Bearer " + token } })
+  ).json();
+  assert.equal(
+    serverList.find((t) => t.text === "精确截止-改名").dueAt,
+    precise,
+    "只改文本不应截断 dueAt"
+  );
+});
+
+test("截止时间:跨过截止时间后无需数据变更即自动标记过期", async () => {
+  // 承接上一条:nina 仍登录,列表中有「精确截止-改名」
+  const token = await loginToken("nina");
+  const dueAt = Date.now() + 1200;
+  const created = await fetch(`${base}/api/todos`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    body: JSON.stringify({ text: "即将过期", dueAt }),
+  });
+  assert.equal(created.status, 201);
+
+  await new Promise((r) => setTimeout(r, 400)); // 轮询同步到本端并完成渲染
+  const list = getElement("todo-list");
+  const li = list.children.find((c) => c.children[1].textContent === "即将过期");
+  assert.ok(li, "应渲染即将过期的条目");
+  const dueEl = li.children.find((c) => c.classList.contains("todo-due"));
+  assert.ok(dueEl);
+  assert.equal(li.classList.contains("is-overdue"), false, "尚未到点不应标记过期");
+  assert.match(dueEl.getAttribute("aria-label"), /^截止 /);
+
+  // 跨过截止时间:期间没有任何数据变更,轮询不会重绘,
+  // 只能由过期刷新定时器就地翻转标记(同一 DOM 节点仍然存在)。
+  await new Promise((r) => setTimeout(r, 1400));
+  assert.ok(
+    getElement("todo-list").children.includes(li),
+    "应就地刷新过期标记,而不是整表重建"
+  );
+  assert.equal(li.classList.contains("is-overdue"), true, "跨过截止时间后应标记过期");
+  assert.match(dueEl.getAttribute("aria-label"), /已过期/);
+  assert.match(dueEl.getAttribute("aria-label"), /截止 \d{4}-\d{2}-\d{2}/);
+});
+
+test("截止时间:无法识别的输入在新增与编辑时被阻断并给出提示", async () => {
+  // 承接上一条:nina 仍登录
+  const token = await loginToken("nina");
+  const authHeaders = { Authorization: "Bearer " + token };
+  const listBefore = await (
+    await fetch(`${base}/api/todos`, { headers: authHeaders })
+  ).json();
+  const beforeCount = listBefore.length;
+
+  // 年份 0000 会被 JS 的 Date 解释成 1900(两位年份规则),与输入不符 -> 无法识别。
+  // 该值在任何时区结果一致;DST 跳过的本地时间等价地走同一条「无法识别」分支。
+  const invalidInput = "0000-01-01T00:00";
+  assert.equal(core.dueInputToDueAt(invalidInput), null, "测试值本身应无法解析");
+
+  // ---------- 新增表单:阻断提交并提示 ----------
+  fillInput("todo-input", "非法截止新增");
+  fillInput("todo-due-input", invalidInput);
+  submitForm("todo-form");
+  await flush();
+
+  const dueErr = getElement("todo-due-error");
+  assert.equal(dueErr.hidden, false, "应展示截止时间错误提示");
+  assert.match(dueErr.textContent, /截止时间无法识别/);
+  assert.equal(getElement("todo-due-input").getAttribute("aria-invalid"), "true");
+  assert.equal(getElement("todo-input").value, "非法截止新增", "阻断时不应清空文本");
+  assert.equal(
+    getElement("todo-due-input").value,
+    invalidInput,
+    "阻断时不应清空用户输入,便于就地修正"
+  );
+
+  let serverList = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(serverList.length, beforeCount, "无法识别的截止时间不应创建待办");
+
+  // 修正输入:input 事件清除错误,提交后正常创建并清空表单
+  const validDue = Date.now() + 60 * 60 * 1000;
+  fillInput("todo-due-input", core.dueAtToInputValue(validDue));
+  getElement("todo-due-input").handlers.input[0]({});
+  assert.equal(dueErr.hidden, true, "修正输入后错误提示应消失");
+  assert.equal(getElement("todo-due-input").getAttribute("aria-invalid"), "false");
+
+  submitForm("todo-form");
+  await flushLong();
+  assert.equal(getElement("todo-due-input").value, "", "成功提交后清空截止时间");
+  serverList = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(serverList.length, beforeCount + 1);
+  const created = serverList.find((t) => t.text === "非法截止新增");
+  assert.ok(created && created.dueAt > Date.now(), "修正后应写入合法的截止时间");
+  const originalDue = created.dueAt;
+
+  // ---------- 编辑态:阻断提交、保持编辑态并就地提示 ----------
+  const index = renderedItems().findIndex((i) => i.text === "非法截止新增");
+  assert.ok(index >= 0, "应能定位刚创建的待办");
+  const { li, editor } = startEditing(index);
+  const dueEditor = li.children.find((c) => c.classList.contains("todo-edit-due"));
+  assert.ok(dueEditor, "编辑态应有截止时间输入框");
+
+  const noPatch = await recordFetch(async () => {
+    dueEditor.value = invalidInput;
+    dueEditor.handlers.input[0]({});
+    editor.handlers.blur[0]({});
+    await flush();
+  });
+  assert.equal(
+    noPatch.filter((u) => /\/api\/todos\/[^?]+$/.test(u.split("?")[0])).length,
+    0,
+    "非法截止时间不应发出 PATCH"
+  );
+
+  const editErr = li.querySelector(".todo-edit-due-error");
+  assert.ok(editErr, "编辑态应渲染错误提示元素");
+  assert.equal(editErr.hidden, false, "编辑态应展示截止时间错误提示");
+  assert.match(editErr.textContent, /截止时间无法识别/);
+  assert.equal(dueEditor.getAttribute("aria-invalid"), "true");
+  assert.equal(li.classList.contains("is-editing"), true, "非法输入应保持编辑态以便修正");
+
+  let after = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(
+    after.find((t) => t.id === created.id).dueAt,
+    originalDue,
+    "非法编辑不应改库"
+  );
+
+  // 修正后回车提交:错误清除并写入新值
+  const fixedDue = Date.now() + 2 * 60 * 60 * 1000;
+  dueEditor.value = core.dueAtToInputValue(fixedDue);
+  dueEditor.handlers.input[0]({});
+  assert.equal(editErr.hidden, true, "修正后编辑态错误提示应消失");
+  dueEditor.handlers.keydown[0]({ key: "Enter", preventDefault() {} });
+  await flushLong();
+
+  after = await (await fetch(`${base}/api/todos`, { headers: authHeaders })).json();
+  assert.equal(
+    after.find((t) => t.id === created.id).dueAt,
+    core.dueInputToDueAt(core.dueAtToInputValue(fixedDue)),
+    "修正后应写入新的截止时间(分钟精度)"
+  );
 });
 
 /* ---------- 删除撤销 ---------- */
@@ -1453,6 +1954,80 @@ test("撤销删除:连续删除只保留一条提示,撤销仅恢复最近一条
   assert.equal(getElement("undo-toast").hidden, true);
 });
 
+test("撤销删除:恢复后保留截止时间,完成/改名不会把 dueAt 提交为 null", async () => {
+  await registerAndSeed("undo_due", []);
+  filterBtns[0].handlers.click[0](); // 全部
+  // 按创建时间倒序,保证索引稳定且不受优先级/截止时间视图影响
+  sortBtns[3].handlers.click[0]();
+
+  const dueInputValue = core.dueAtToInputValue(Date.now() + 24 * 60 * 60 * 1000);
+  const expectedDue = core.dueInputToDueAt(dueInputValue);
+  assert.ok(expectedDue > Date.now(), "测试用截止时间应在未来");
+
+  fillInput("todo-input", "撤销保留截止");
+  fillInput("todo-due-input", dueInputValue);
+  submitForm("todo-form");
+  await flushLong();
+
+  const findLi = (text) =>
+    getElement("todo-list").children.find((li) => li.children[1].textContent === text);
+  const dueBadgeOf = (li) => li.children.find((c) => c.classList.contains("todo-due"));
+
+  let li = findLi("撤销保留截止");
+  assert.ok(li, "应渲染新建的待办");
+  let badge = dueBadgeOf(li);
+  assert.ok(badge, "新建后应展示截止时间");
+  const badgeText = badge.textContent;
+  assert.match(badgeText, /^截止 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+  // 经 UI 删除后再撤销:截止时间必须原样回到列表
+  clickDelete(0);
+  await flush();
+  assert.equal(findLi("撤销保留截止"), undefined, "删除后条目应从列表移除");
+  assert.equal(getElement("undo-toast").hidden, false, "删除后应显示撤销提示");
+
+  getElement("undo-btn").handlers.click[0]();
+  await flushLong();
+
+  li = findLi("撤销保留截止");
+  assert.ok(li, "撤销后条目应恢复");
+  badge = dueBadgeOf(li);
+  assert.ok(badge, "撤销恢复后仍应展示截止时间");
+  assert.equal(badge.textContent, badgeText, "撤销恢复后的截止时间文案应与删除前一致");
+
+  let serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.equal(
+    serverList.find((t) => t.text === "撤销保留截止").dueAt,
+    expectedDue,
+    "撤销恢复后服务端 dueAt 不应丢失"
+  );
+
+  // 切换完成状态 + 修改文本:若恢复时本地丢了 dueAt,这里会把 dueAt:null 提交上去
+  const idxBefore = renderedItems().findIndex((i) => i.text === "撤销保留截止");
+  clickCheckbox(idxBefore);
+  await flushLong();
+
+  const idxAfter = renderedItems().findIndex((i) => i.text === "撤销保留截止");
+  const { editor } = startEditing(idxAfter);
+  editor.value = "撤销保留截止-改名";
+  editor.handlers.input[0]();
+  editor.handlers.blur[0]({});
+  await flushLong();
+
+  const token = await loginToken("undo_due");
+  serverList = await (
+    await fetch(`${base}/api/todos`, { headers: { Authorization: "Bearer " + token } })
+  ).json();
+  const updated = serverList.find((t) => t.text === "撤销保留截止-改名");
+  assert.ok(updated, "改名应持久化");
+  assert.equal(updated.completed, true, "完成状态应持久化");
+  assert.equal(
+    updated.dueAt,
+    expectedDue,
+    "完成/改名后服务端 dueAt 仍应等于原值,而不是 null"
+  );
+});
+
 test("撤销删除:登出后清理撤销入口,点击不再发起恢复请求", async () => {
   await registerAndSeed("undo_logout", ["登出前删除"]);
   filterBtns[0].handlers.click[0]();
@@ -1474,4 +2049,646 @@ test("撤销删除:登出后清理撤销入口,点击不再发起恢复请求", 
     0,
     "登出后的撤销点击不应发起恢复请求"
   );
+});
+
+/* ---------- 创建时间排序:增量同步 ---------- */
+
+test("增量同步:远端新建的最新项排在最前,纯完成变更不跳位", async () => {
+  // 使用独立用户 nora,避免与前面用例的用户数据混杂
+  getElement("logout-btn").handlers.click[0]();
+  await flush();
+  clickTab(1);
+  fillInput("register-username", "nora");
+  fillInput("register-password", "secret1234567");
+  submitForm("register-form");
+  await flush();
+
+  // 本用例验证「创建时间」视图下的顺序稳定性,先切换到该视图
+  sortBtns[3].handlers.click[0]();
+  assert.equal(sortBtns[3].getAttribute("aria-pressed"), "true");
+
+  fillInput("todo-input", "较早任务");
+  submitForm("todo-form");
+  await flush();
+  fillInput("todo-input", "较新任务");
+  submitForm("todo-form");
+  await flush();
+
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["较新任务", "较早任务"],
+    "首屏按 createdAt 降序"
+  );
+
+  // 模拟第二个浏览器:同一账号新建一条最新的待办
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "nora", password: "secret1234567" }),
+  });
+  const { token } = await loginRes.json();
+  const authHeaders = {
+    "Content-Type": "application/json",
+    Authorization: "Bearer " + token,
+  };
+
+  const createRes = await fetch(`${base}/api/todos`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ text: "远端最新任务" }),
+  });
+  assert.equal(createRes.status, 201);
+
+  // 等待轮询把远端新增合并进来
+  await new Promise((r) => setTimeout(r, 600));
+
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["远端最新任务", "较新任务", "较早任务"],
+    "增量同步后最新创建的在最前"
+  );
+
+  // 另一会话只变更完成状态:createdAt 不变,条目不应跳位
+  const remoteList = await (await fetch(`${base}/api/todos`, {
+    headers: { Authorization: "Bearer " + token },
+  })).json();
+  const oldest = remoteList.find((t) => t.text === "较早任务");
+  assert.ok(oldest);
+  const patchRes = await fetch(`${base}/api/todos/${encodeURIComponent(oldest.id)}`, {
+    method: "PATCH",
+    headers: authHeaders,
+    body: JSON.stringify({ completed: true }),
+  });
+  assert.equal(patchRes.status, 200);
+
+  await new Promise((r) => setTimeout(r, 600));
+
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["远端最新任务", "较新任务", "较早任务"],
+    "纯完成状态变更不应导致条目跳位"
+  );
+  assert.equal(renderedItems()[2].completed, true);
+});
+
+/* ---------- 关键字搜索 ---------- */
+
+test("关键字搜索:与三态筛选组合、无结果专用空状态、清空恢复全量", async () => {
+  await registerAndSeed("noah", ["买牛奶", "写代码", "买面包"]);
+  // 默认按创建时间倒序:最后创建的排在最前
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买面包", "写代码", "买牛奶"]);
+  assert.equal(getElement("search-clear-btn").hidden, true, "未搜索时不显示清除按钮");
+
+  // 输入非空关键字:检索命中项,统计按结果集口径
+  typeSearch("买");
+  await flush();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买面包", "买牛奶"]);
+  assert.equal(getElement("search-clear-btn").hidden, false);
+  assert.match(getElement("search-status").textContent, /找到 2 项匹配「买」/);
+  assert.equal(getElement("stats-total").textContent, "2", "搜索态统计按结果集展示");
+
+  // 与三态筛选 AND 组合:已完成标签下暂无命中项
+  filterBtns[2].handlers.click[0]();
+  assert.equal(getElement("todo-list").children.length, 0);
+  assert.equal(getElement("empty-state").hidden, false);
+  assert.equal(getElement("empty-state-title").textContent, "没有匹配的待办");
+  assert.match(getElement("empty-state-text").textContent, /匹配「买」/);
+  assert.equal(getElement("empty-state-action").hidden, true, "搜索态不提供添加引导");
+  assert.equal(getElement("list-pagination").hidden, true);
+
+  filterBtns[1].handlers.click[0](); // 进行中:两条都匹配
+  assert.equal(getElement("todo-list").children.length, 2);
+
+  // 完成一条后,已完成筛选下只显示该条
+  filterBtns[0].handlers.click[0]();
+  clickCheckbox(1); // 买牛奶(搜索命中集按创建时间倒序,买牛奶在第二位)
+  await flush();
+  filterBtns[2].handlers.click[0]();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买牛奶"]);
+  filterBtns[0].handlers.click[0]();
+
+  // 无结果:展示含关键字的专用空状态,隐藏添加入口与分页
+  typeSearch("不存在的关键字");
+  await flush();
+  assert.equal(getElement("todo-list").children.length, 0);
+  assert.equal(getElement("empty-state-title").textContent, "没有匹配的待办");
+  assert.match(getElement("empty-state-text").textContent, /不存在的关键字/);
+  assert.equal(getElement("empty-state-action").hidden, true);
+  assert.equal(getElement("list-pagination").hidden, true);
+
+  // 清除按钮:发起不带 q 的 GET,恢复全量列表
+  getElement("search-clear-btn").handlers.click[0]();
+  await flush();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买面包", "写代码", "买牛奶"]);
+  assert.equal(getElement("todo-search").value, "");
+  assert.equal(getElement("search-clear-btn").hidden, true);
+  assert.equal(getElement("search-status").textContent, "");
+  assert.equal(getElement("stats-total").textContent, "3");
+});
+
+test("关键字搜索:清空请求不带 q,纯空白与 Esc 等价于清空", async () => {
+  assert.ok(window.TodoApi.hasSession(), "应处于登录态");
+
+  // 清除按钮
+  typeSearch("买");
+  await flush();
+  assert.equal(getElement("todo-list").children.length, 2);
+
+  let rec = recordRequests();
+  try {
+    getElement("search-clear-btn").handlers.click[0]();
+    await flush();
+  } finally {
+    rec.restore();
+  }
+  assert.ok(
+    rec.urls.some((u) => /\/api\/todos$/.test(u)),
+    "清空搜索应请求不带 q 的全量列表"
+  );
+  assert.ok(!rec.urls.some((u) => /[?&]q=/.test(u)), "清空请求不应带 q");
+  assert.ok(!rec.urls.some((u) => /[?&]since=/.test(u)), "清空请求不应带 since");
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买面包", "写代码", "买牛奶"]);
+
+  // Esc 清除
+  typeSearch("代码");
+  await flush();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["写代码"]);
+  escapeSearch();
+  await flush();
+  assert.equal(getElement("todo-search").value, "");
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买面包", "写代码", "买牛奶"]);
+
+  // 纯空白等价于清空
+  typeSearch("买");
+  await flush();
+  assert.equal(getElement("todo-list").children.length, 2);
+  typeSearch("   ");
+  await flush();
+  assert.equal(getElement("todo-search").value, "");
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买面包", "写代码", "买牛奶"]);
+});
+
+test("关键字搜索:q 与 since 互斥,搜索期间暂停轮询,清空后恢复", async () => {
+  assert.ok(window.TodoApi.hasSession(), "应处于登录态");
+  typeSearch("买");
+  await flush();
+  assert.equal(getElement("todo-list").children.length, 2);
+
+  let rec = recordRequests();
+  try {
+    // 轮询间隔 150ms,搜索态下等待多轮均不应出现 since 请求
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(
+      rec.urls.filter((u) => /[?&]since=/.test(u)).length,
+      0,
+      "搜索期间不应发出 since 轮询请求"
+    );
+    assert.equal(
+      rec.urls.filter((u) => /[?&]q=/.test(u)).length,
+      0,
+      "关键字未变化时不应重复检索"
+    );
+
+    // 切换筛选只影响本地投影,不重新请求
+    filterBtns[1].handlers.click[0]();
+    filterBtns[2].handlers.click[0]();
+    filterBtns[0].handlers.click[0]();
+    await flush();
+    assert.equal(
+      rec.urls.filter((u) => /[?&]q=/.test(u)).length,
+      0,
+      "切换筛选不应重新请求"
+    );
+  } finally {
+    rec.restore();
+  }
+
+  // 清空后恢复增量轮询
+  let rec2 = recordRequests();
+  try {
+    getElement("search-clear-btn").handlers.click[0]();
+    await new Promise((r) => setTimeout(r, 500));
+  } finally {
+    rec2.restore();
+  }
+  assert.ok(
+    rec2.urls.some((u) => /[?&]since=/.test(u)),
+    "清空搜索后应恢复 since 增量轮询"
+  );
+
+  // 任何请求都不会同时携带 q 与 since
+  const both = [...rec.urls, ...rec2.urls].filter(
+    (u) => /[?&]q=/.test(u) && /[?&]since=/.test(u)
+  );
+  assert.deepEqual(both, []);
+});
+
+test("关键字搜索:搜索态写入不误删未命中项,清除已完成只删命中项", async () => {
+  await registerAndSeed("olivia", ["苹果", "香蕉", "牛奶"]);
+  typeSearch("苹果");
+  await flush();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["苹果"]);
+
+  // 搜索态下新建:一条命中、一条不命中
+  fillInput("todo-input", "苹果派");
+  submitForm("todo-form");
+  await new Promise((r) => setTimeout(r, 300));
+  fillInput("todo-input", "整理房间");
+  submitForm("todo-form");
+  await new Promise((r) => setTimeout(r, 300));
+
+  // 结果集只保留命中项;未命中的新条目仍存在于服务端(没有误删)
+  assert.deepEqual(renderedItems().map((i) => i.text), ["苹果派", "苹果"]);
+  let serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.deepEqual(
+    serverList.map((t) => t.text).sort(),
+    ["苹果", "苹果派", "整理房间", "香蕉", "牛奶"].sort(),
+    "未命中关键字的条目不应因搜索而被删除"
+  );
+
+  // 编辑命中项使其不再命中:结果集移除,服务端仍可查到新文本
+  const { editor } = startEditing(1); // 苹果(最新创建的苹果派在首位)
+  editor.value = "西瓜";
+  editor.handlers.input[0]({});
+  editor.handlers.blur[0]({});
+  await new Promise((r) => setTimeout(r, 400));
+
+  assert.deepEqual(renderedItems().map((i) => i.text), ["苹果派"]);
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.deepEqual(
+    serverList.map((t) => t.text).sort(),
+    ["苹果派", "整理房间", "西瓜", "香蕉", "牛奶"].sort(),
+    "改名后服务端保留新文本,不应触发 DELETE"
+  );
+
+  // 清除已完成:仅删除命中关键字且已完成的条目
+  await registerAndSeed("paul", ["买牛奶", "买面包", "写代码"]);
+  clickCheckbox(0);
+  await flush();
+  clickCheckbox(1);
+  await flush();
+  clickCheckbox(2);
+  await flush();
+  assert.equal(getElement("stats-completed").textContent, "3");
+
+  typeSearch("买");
+  await flush();
+  assert.deepEqual(renderedItems().map((i) => i.text), ["买面包", "买牛奶"]);
+  assert.equal(getElement("clear-completed-btn").disabled, false);
+
+  const clearBtn = getElement("clear-completed-btn");
+  clearBtn.handlers.click[0](); // 进入二次确认
+  clearBtn.handlers.click[0](); // 真正清除
+  await new Promise((r) => setTimeout(r, 400));
+
+  assert.equal(getElement("todo-list").children.length, 0, "命中且已完成的条目应被清除");
+  serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.deepEqual(
+    serverList.map((t) => t.text),
+    ["写代码"],
+    "未命中关键字的已完成条目必须保留"
+  );
+});
+
+test("关键字搜索:快速连续输入只采纳最后一次关键字(过期响应被丢弃)", async () => {
+  await registerAndSeed("quinn", ["苹果", "代码"]);
+
+  const realFetch = global.fetch;
+  let releaseApple;
+  const appleGate = new Promise((resolve) => {
+    releaseApple = resolve;
+  });
+  const appleQuery = encodeURIComponent("苹果");
+
+  // 挂起第一条(苹果)检索请求的响应,模拟网络乱序
+  global.fetch = function (url, opts) {
+    const target = String(url);
+    const result = realFetch(url, opts);
+    if (/[?&]q=/.test(target) && target.includes(appleQuery)) {
+      return result.then((res) => appleGate.then(() => res));
+    }
+    return result;
+  };
+
+  try {
+    typeSearch("苹果");
+    await new Promise((r) => setTimeout(r, 60)); // 请求已发出但未返回
+    typeSearch("代码");
+    await flush();
+    assert.deepEqual(renderedItems().map((i) => i.text), ["代码"]);
+
+    // 释放过期响应:不应覆盖最新关键字的结果
+    releaseApple();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(renderedItems().map((i) => i.text), ["代码"]);
+    assert.match(getElement("search-status").textContent, /「代码」/);
+  } finally {
+    releaseApple();
+    global.fetch = realFetch;
+  }
+
+  // 收尾:清空搜索,避免影响后续用例
+  getElement("search-clear-btn").handlers.click[0]();
+  await flush();
+});
+/* ---------- 关键字搜索 ---------- */
+
+test("关键字搜索:输入即检索,与三态筛选组合,清空恢复全量列表", async () => {
+  await seedUser("kate48", ["买牛奶", "写代码", "买咖啡", "跑步"]);
+  // 默认按创建时间倒序
+  assert.deepEqual(renderedItems().map((i) => i.text), ["跑步", "买咖啡", "写代码", "买牛奶"]);
+
+  const recorder = recordFetchUrls();
+  try {
+    typeSearch("买");
+
+    // 测试环境关闭了防抖:输入即发起检索(轮询请求不带 q,不计入)
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(recorder.qRequests().length, 1, "输入关键字应立即发起检索");
+
+    await waitFor(
+      () => renderedItems().map((i) => i.text).join("|") === "买咖啡|买牛奶",
+      "检索响应到达后应渲染命中项(创建时间倒序)"
+    );
+    assert.equal(recorder.qRequests().length, 1);
+    assert.match(recorder.qRequests()[0], new RegExp(`q=${encodeURIComponent("买")}(&|$)`));
+
+    // 统计按当前结果集口径展示(与 PR #49 的搜索行为一致)
+    assert.equal(getElement("stats-total").textContent, "2");
+    assert.equal(getElement("remaining-count-number").textContent, "2");
+
+    // 搜索 × 「进行中」:命中项均为未完成,组合后仍是两条
+    filterBtns[1].handlers.click[0]();
+    assert.deepEqual(renderedItems().map((i) => i.text), ["买咖啡", "买牛奶"]);
+
+    // 搜索 × 「已完成」:无命中,展示搜索语境空状态且不显示添加引导
+    filterBtns[2].handlers.click[0]();
+    assert.equal(getElement("todo-list").children.length, 0);
+    assert.equal(getElement("empty-state").hidden, false);
+    assert.equal(getElement("empty-state-title").textContent, "没有匹配的待办");
+    assert.match(getElement("empty-state-text").textContent, /买/);
+    assert.equal(getElement("empty-state-action").hidden, true);
+
+    // 回到「全部」后清空搜索:不发送请求,直接恢复内存中的全量列表
+    filterBtns[0].handlers.click[0]();
+    const qBeforeClear = recorder.qRequests().length;
+
+    typeSearch("   ");
+    assert.deepEqual(
+      renderedItems().map((i) => i.text),
+      ["跑步", "买咖啡", "写代码", "买牛奶"],
+      "纯空白关键字立即恢复普通列表"
+    );
+
+    typeSearch("");
+    await waitSearch();
+    assert.deepEqual(
+      renderedItems().map((i) => i.text),
+      ["跑步", "买咖啡", "写代码", "买牛奶"]
+    );
+    assert.equal(recorder.qRequests().length, qBeforeClear, "清空搜索不应发起任何检索请求");
+  } finally {
+    recorder.restore();
+  }
+});
+
+test("关键字搜索:200ms 防抖窗口内连续输入只合并为一次检索", async () => {
+  await seedUser("debounce48", ["防抖牛奶", "防抖面包"]);
+
+  // 全局默认关闭防抖以保证多数用例断言确定;这里临时恢复生产默认值,
+  // 覆盖「输入 -> 防抖 -> 只检索最后一次关键字」的真实分支。
+  window.TODO_SEARCH_DEBOUNCE_MS = 200;
+  const recorder = recordFetchUrls();
+  try {
+    typeSearch("防");
+    typeSearch("防抖");
+
+    // 防抖窗口内不应发起检索(轮询请求不带 q,不计入)
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(recorder.qRequests().length, 0, "防抖窗口内不应立即发起检索");
+
+    await waitFor(
+      () => recorder.qRequests().length === 1,
+      "防抖到期后应发起一次检索"
+    );
+    assert.match(
+      recorder.qRequests()[0],
+      new RegExp(`q=${encodeURIComponent("防抖")}(&|$)`),
+      "应只检索最后一次输入的关键字"
+    );
+    await waitFor(
+      () => renderedItems().map((i) => i.text).join("|") === "防抖面包|防抖牛奶",
+      "防抖结束后的检索结果应渲染(创建时间倒序)"
+    );
+
+    // 再观察一小段时间:不应补发第一次输入的检索
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(recorder.qRequests().length, 1, "连续输入只应合并为一次检索");
+  } finally {
+    recorder.restore();
+    window.TODO_SEARCH_DEBOUNCE_MS = 0;
+  }
+
+  // 收尾:清空搜索,恢复普通列表
+  getElement("search-clear-btn").handlers.click[0]();
+  await flush();
+});
+
+test("关键字搜索:回车立即检索,q 与 since 互斥,搜索态写操作不影响未命中项", async () => {
+  await seedUser("liam48", ["苹果", "香蕉", "苹果派"]);
+
+  const recorder = recordFetchUrls();
+  try {
+    typeSearch("苹果");
+    await waitFor(() => recorder.qRequests().length === 1, "输入关键字应发起检索");
+    const beforeEnter = recorder.qRequests().length;
+    assert.equal(pressSearchEnter(), true, "回车应被搜索框拦截");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      recorder.qRequests().length,
+      beforeEnter + 1,
+      "回车应立即再发起一次检索"
+    );
+    await waitFor(
+      () => renderedItems().map((i) => i.text).join("|") === "苹果派|苹果",
+      "回车检索结果应渲染(创建时间倒序)"
+    );
+
+    const qUrls = recorder.qRequests();
+    assert.ok(qUrls.length >= 1);
+    for (const url of qUrls) {
+      assert.match(url, new RegExp(`q=${encodeURIComponent("苹果")}(&|$)`));
+    }
+
+    // 任何请求都不得同时携带 q 与 since(检索是全量语义)
+    for (const url of recorder.urls) {
+      assert.ok(
+        !(url.includes("q=") && url.includes("since=")),
+        `请求不应同时携带 q 与 since: ${url}`
+      );
+    }
+
+    // ---------- 搜索态下的写操作 ----------
+    // 删除一条命中项:只删这一条,未命中的「香蕉」不受影响
+    clickDelete(1); // 苹果(创建较晚的苹果派在首位)
+    await flush();
+    assert.deepEqual(renderedItems().map((i) => i.text), ["苹果派"]);
+
+    // 新增一条未命中当前关键字的待办:服务端应真实创建,但当前搜索视图不展示它
+    fillInput("todo-input", "橙汁");
+    submitForm("todo-form");
+    await flush();
+    assert.deepEqual(
+      renderedItems().map((i) => i.text),
+      ["苹果派"],
+      "新增未命中项不进入当前搜索视图"
+    );
+
+    // 勾选命中项:只改这一条
+    clickCheckbox(0); // 苹果派
+    await flush();
+    assert.equal(renderedItems()[0].completed, true);
+
+    // 编辑命中项:改的是全量数据里的同一条
+    const { editor } = startEditing(0);
+    editor.value = "苹果派改名";
+    editor.handlers.blur[0]({});
+    await flush();
+    assert.deepEqual(renderedItems().map((i) => i.text), ["苹果派改名"]);
+
+    // 清空搜索:恢复全量列表,未命中项(香蕉/橙汁)完好且状态正确
+    typeSearch("");
+    assert.deepEqual(
+      renderedItems(),
+      [
+        { text: "橙汁", completed: false },
+        { text: "苹果派改名", completed: true },
+        { text: "香蕉", completed: false },
+      ],
+      "搜索态写操作不得误删或覆盖未命中项"
+    );
+
+    const serverList = await (await fetch(`${base}/api/todos`)).json();
+    assert.deepEqual(
+      serverList.map((t) => ({ text: t.text, completed: !!t.completed })),
+      [
+        { text: "香蕉", completed: false },
+        { text: "苹果派改名", completed: true },
+        { text: "橙汁", completed: false },
+      ],
+      "服务端列表仍按优先级/创建时间升序返回"
+    );
+  } finally {
+    recorder.restore();
+  }
+});
+
+test("关键字搜索:无匹配空状态、迟到响应丢弃与会话重置", async () => {
+  await seedUser("mia48", ["任务一", "任务二", "杂项"]);
+
+  // ---------- 无匹配:搜索专用空状态,隐藏「添加第一个待办」 ----------
+  typeSearch("不存在的关键字");
+  await waitFor(
+    () => getElement("empty-state").hidden === false && getElement("todo-list").children.length === 0,
+    "无匹配时应展示空状态"
+  );
+  assert.equal(getElement("todo-list").children.length, 0);
+  assert.equal(getElement("empty-state").hidden, false);
+  assert.equal(getElement("empty-state-title").textContent, "没有匹配的待办");
+  assert.match(getElement("empty-state-text").textContent, /不存在的关键字/);
+  assert.equal(getElement("empty-state-action").hidden, true);
+  assert.equal(getElement("list-pagination").hidden, true);
+
+  // 清空后恢复三条
+  typeSearch("");
+  assert.equal(getElement("todo-list").children.length, 3);
+  assert.equal(getElement("empty-state").hidden, true);
+
+  // ---------- 迟到的搜索响应必须被丢弃 ----------
+  const realFetch = global.fetch;
+  global.fetch = function (url, opts) {
+    if (String(url).includes("/api/todos?") && String(url).includes("q=")) {
+      // 模拟慢网络:检索请求比用户清空输入更晚返回
+      return new Promise((resolve, reject) => {
+        setTimeout(() => {
+          realFetch(url, opts).then(resolve, reject);
+        }, 250);
+      });
+    }
+    return realFetch(url, opts);
+  };
+  try {
+    typeSearch("任务");
+    await new Promise((r) => setTimeout(r, 100)); // 请求已发出但尚未返回(被延迟 250ms)
+    typeSearch(""); // 响应到达前清空搜索
+    await new Promise((r) => setTimeout(r, 700)); // 等迟到响应回来
+    assert.equal(getElement("todo-search").value, "");
+    assert.deepEqual(
+      renderedItems().map((i) => i.text),
+      ["杂项", "任务二", "任务一"],
+      "迟到的检索响应不应重新收窄列表"
+    );
+  } finally {
+    global.fetch = realFetch;
+  }
+
+  // ---------- 登出重置搜索,重新登录后为全量普通列表 ----------
+  typeSearch("任务");
+  await waitFor(
+    () => renderedItems().map((i) => i.text).join("|") === "任务二|任务一",
+    "搜索「任务」应只命中两条"
+  );
+
+  getElement("logout-btn").handlers.click[0]();
+  await flush();
+  assert.equal(getElement("auth-view").hidden, false);
+  assert.equal(getElement("todo-search").value, "", "登出后搜索关键字应被清空");
+
+  clickTab(0);
+  fillInput("login-username", "mia48");
+  fillInput("login-password", "secret1234567");
+  submitForm("login-form");
+  await waitFor(
+    () =>
+      getElement("app-view").hidden === false &&
+      getElement("current-user").textContent === "mia48" &&
+      renderedItems().length === 3,
+    "重新登录后应加载全量列表"
+  );
+  assert.equal(getElement("todo-search").value, "", "重新登录后不应恢复上次搜索");
+  assert.deepEqual(
+    renderedItems().map((i) => i.text),
+    ["杂项", "任务二", "任务一"],
+    "重新登录后展示全量列表"
+  );
+});
+
+test("关键字搜索:命中结果沿用每页 20 条分页与加载更多", async () => {
+  const seeds = [];
+  for (let i = 0; i < 26; i++) seeds.push(`目标 ${i}`);
+  await seedUser("nina48", seeds);
+  assert.equal(getElement("stats-total").textContent, "26");
+
+  typeSearch("目标");
+  await waitFor(
+    () => getElement("todo-list").children.length === 20 && getElement("list-pagination").hidden === false,
+    "搜索结果应渲染第一页"
+  );
+
+  assert.equal(getElement("todo-list").children.length, 20, "搜索结果默认只渲染一页");
+  assert.equal(getElement("stats-total").textContent, "26", "命中集即全量时统计一致");
+  assert.equal(getElement("empty-state").hidden, true);
+  assert.equal(getElement("list-pagination").hidden, false);
+  assert.match(getElement("list-status").textContent, /20 \/ 26/);
+  assert.equal(getElement("load-more-btn").hidden, false);
+
+  getElement("load-more-btn").handlers.click[0]();
+  assert.equal(getElement("todo-list").children.length, 26);
+  assert.match(getElement("list-status").textContent, /已全部加载,共 26 项/);
+
+  // 清空搜索:恢复普通列表并从第一页开始
+  typeSearch("");
+  assert.equal(getElement("todo-list").children.length, 20);
+  assert.equal(getElement("stats-total").textContent, "26");
+
 });
