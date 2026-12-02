@@ -86,8 +86,16 @@ npm start
 | POST | `/api/todos` | 新建待办,body `{ text, completed?, priority? }`(需鉴权) |
 | PATCH | `/api/todos/:id` | 更新待办,body `{ text?, completed?, priority? }`(需鉴权) |
 | DELETE | `/api/todos/:id` | 删除待办(软删除,需鉴权) |
+| POST | `/api/todos/:id/restore` | 撤销删除:恢复当前用户自己的墓碑(需鉴权)。不存在/他人 `404`;未删除 `409 code=NOT_DELETED`;恢复后超出配额 `409 code=TODO_QUOTA_EXCEEDED` |
 
 待办项数据结构:`{ id, text, completed, priority, createdAt, updatedAt, deleted }`。
+
+撤销删除说明:删除是软删除(写入 `deleted=1` 墓碑),`POST /api/todos/:id/restore`
+把 `deleted` 置回 `0` 并刷新 `updatedAt`(进程内单调递增),条目因此会出现在
+`GET /api/todos?since=<删除前游标>` 的增量结果里,其他端可同步到恢复。
+恢复计入单用户未删除配额;配额已满时保持墓碑状态并返回 409。
+前端在删除成功后显示「已删除 · 撤销」提示,窗口由 `window.TODO_UNDO_WINDOW_MS`
+控制(默认 5000ms),连续删除只保留最近一条的撤销入口。
 
 优先级 `priority` 取值为整数 `0`(低)/ `1`(普通)/ `2`(高),新待办默认 `1`。
 之所以用数值而不是字符串,是因为排序可以直接在 SQL 中完成
@@ -117,6 +125,30 @@ npm start
   墓碑(已删除记录)不计入配额,因此长期使用不会因历史删除次数累积而撞上限。
   可通过 `openDb(path, { maxTodosPerUser })` 或
   `startServer({ maxTodosPerUser })` 覆盖(主要便于测试与运维调优)。
+
+#### 写接口限流
+
+- **维度**:按**已鉴权用户**计数(`req.userId`),同一用户的
+  `POST /api/todos`、`POST /api/todos/:id/restore`、`PATCH /api/todos/:id`、
+  `DELETE /api/todos/:id`
+  **共用一个桶**;不同用户互不影响。限流中间件位于鉴权之后,未携带
+  有效会话的写请求仍然先返回 `401`,不会被限流掩盖。
+- **阈值**:默认 **60 次 / 60 秒**(滑动窗口),可用环境变量
+  `RATE_LIMIT_WRITE_PER_MIN` 覆盖;非法值(非正整数)或缺失时回退默认 60。
+  也可在 `createApp` / `startServer` 的 `rateLimit.maxWritesPerMinute`
+  中显式指定,显式配置优先于环境变量。
+- **超限响应**:`429` + `Retry-After` 头(整数秒,向上取整,最小 1):
+
+  ```json
+  { "error": "操作过于频繁,请稍后再试", "code": "RATE_LIMITED", "retryAfterMs": 42000 }
+  ```
+
+- **计数时机**:请求通过鉴权后立即计数,再做请求体校验,因此返回
+  `400` / `404` / `409` 的失败写请求同样占用额度,不能靠非法请求绕过限流。
+- **读接口不计数**:`GET /api/todos`、`GET /api/me`、`/healthz`、
+  注册/登录/登出均不接入该限流;写桶超限期间读取仍然返回 `200`。
+- **局限**:与登录/注册限流一样是**进程内内存**实现,重启后清零,
+  多实例之间不共享;需要跨实例一致限流时应放到反向代理或 Redis 层。
 
 ### 增量同步与删除
 
@@ -176,6 +208,7 @@ SQLite 文件由单个服务进程独占写入。同一份 `TODO_DB_PATH` 被多
 | `PORT` | `3000` | HTTP 监听端口 |
 | `TODO_DB_PATH` | `data/todo.db` | SQLite 文件路径(目录不存在会自动创建) |
 | `TODO_SESSION_TTL_MS` / `SESSION_TTL_DAYS` | 30 天 | 会话有效期 |
+| `SHUTDOWN_TIMEOUT_MS` | `10000` | 优雅关闭时等待在途请求排空的上限(毫秒);超时后强制退出。非法值(非正整数)回退默认值 |
 
 ```bash
 PORT=8080 TODO_DB_PATH=/var/lib/todo/todo.db npm start
@@ -196,7 +229,38 @@ PORT=8080 TODO_DB_PATH=/var/lib/todo/todo.db npm start
 { "ok": false, "db": "error" }
 ```
 
+关闭流程开始后同样返回 `503`(见下节):
+
+```json
+{ "ok": false, "db": "shutting-down" }
+```
+
 探针请以 **HTTP 状态码** 判断(200 = 就绪,503 = 未就绪),不要只解析 `ok` 字段。
+
+### 优雅关闭
+
+服务进程监听 `SIGTERM` 与 `SIGINT`,两者触发**同一套**关闭流程(`Ctrl+C` 与
+容器编排下发的停止信号行为一致):
+
+1. 停止接收新连接(`server.close()`,监听端口立即关闭,新连接被拒绝);
+2. 等待在途请求处理完毕。关闭期间 `/healthz` 与 `/api/health` 立即返回
+   `503 { "ok": false, "db": "shutting-down" }`,让负载均衡尽快把流量摘走;
+   空闲的 keep-alive 连接会被主动回收,保证排空在有限时间内结束;
+3. 关闭 SQLite 连接(`store.close()`),清理过期会话的定时器;
+4. 打印一行结构化日志后以**退出码 0** 退出。
+
+```json
+{"event":"server_shutdown_complete","reason":"drained","signal":"SIGTERM","forced":false,"exitCode":0,"inFlightAtStart":1,"drainedRequests":1,"inFlightRemaining":0,"elapsedMs":12,"timeoutMs":10000}
+```
+
+超时与重复信号的处理:
+
+- 排空耗时超过 `SHUTDOWN_TIMEOUT_MS`(默认 `10000` 毫秒)时不再等待,
+  直接强制退出(退出码 `1`),避免进程被容器管理器 `SIGKILL`;
+- 关闭过程中再次收到 `SIGTERM`/`SIGINT` 会**立即**强制退出(退出码 `1`)且不会
+  抛未捕获异常;关闭流程只启动一次,重复信号不会重复进入;
+- 部署时应给容器留出大于 `SHUTDOWN_TIMEOUT_MS` 的停止宽限期,例如
+  `docker stop --time=15` 或 systemd 的 `TimeoutStopSec=15s`。
 
 ### 会话与密码
 
@@ -209,8 +273,8 @@ PORT=8080 TODO_DB_PATH=/var/lib/todo/todo.db npm start
 
 ### 已知的部署边界
 
-- 登录/注册限流是**进程内内存**实现,重启后清零,多实例之间也不共享;
-  需要跨实例一致限流时应放到反向代理或 Redis 层。
+- 登录/注册限流与写接口限流都是**进程内内存**实现,重启后清零,
+  多实例之间也不共享;需要跨实例一致限流时应放到反向代理或 Redis 层。
 - 页面通过 `connect-src 'self'` 限定同源请求,若把前端与 API 分域名部署,
   需要同时调整 CSP 与 cookie 的 `SameSite`/`Domain` 配置。
 
@@ -246,7 +310,15 @@ npm test
 | `test/priority.test.js` | 优先级测试(旧库默认值 / SQL 排序 / 增量同步) |
 | `test/session.test.js` | 会话生命周期测试(过期 401 / 惰性删除 / 定时清理 / TTL 解析 / expires_at 迁移) |
 | `test/security.test.js` | 安全专项测试(登录/注册限流、密码强度、cookie 会话、安全响应头、CSP、健康检查) |
+| `test/rate-limit-write.test.js` | 写接口限流测试(按用户计数 / 跨方法共用桶 / 窗口恢复 / GET 不计数 / 401 优先 / env 覆盖与非法回退) |
 | `test/db-write.test.js` | 写路径事务测试(并发配额、withTx 回滚、busy_timeout) |
+| `test/shutdown.test.js` | 优雅关闭测试(SIGTERM 排空、关闭期健康检查 503、超时强制退出、重复信号) |
 
 push 验证 2026-10-16
 PR 创建验证 2026-10-16
+
+## Pipeline Smoke
+
+- **生成**:按任务描述产出包含范围、方案与验收标准的提案,内容可直接评审。
+- **确认**:提案经人工或门禁复核通过后才进入可执行状态,未确认的提案不派发。
+- **派发 → 执行**:提案下发至目标工作流与角色,角色执行后把结果回写到链路记录,形成可追溯的闭环。
