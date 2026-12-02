@@ -100,11 +100,12 @@
       </div>
 
       <!-- 排序切换:仅前端视图偏好,不影响服务端顺序与数据结构。
-           默认按截止时间升序(无截止时间的排在最后),可切回优先级方向 -->
+           默认按创建时间从新到旧,可切换优先级方向或截止时间升序 -->
       <div id="sort-controls" class="filters sort-controls" role="group" aria-label="排序方式">
         <button type="button" id="sort-order-desc" class="filter-btn" data-sort="desc" aria-pressed="false" aria-label="按优先级从高到低排序">高→低</button>
         <button type="button" id="sort-order-asc" class="filter-btn" data-sort="asc" aria-pressed="false" aria-label="按优先级从低到高排序">低→高</button>
-        <button type="button" id="sort-order-due" class="filter-btn is-active" data-sort="due" aria-pressed="true" aria-label="按截止时间从早到晚排序">截止时间</button>
+        <button type="button" id="sort-order-due" class="filter-btn" data-sort="due" aria-pressed="false" aria-label="按截止时间从早到晚排序">截止时间</button>
+        <button type="button" id="sort-order-created" class="filter-btn is-active" data-sort="created" aria-pressed="true" aria-label="按创建时间从新到旧排序">创建时间</button>
       </div>
 
       <!-- 关键字搜索:与上方三态筛选组合生效,清空后恢复普通列表 -->

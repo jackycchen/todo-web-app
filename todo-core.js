@@ -48,9 +48,10 @@
    *  - priority 按优先级排序,方向由 SORT_ORDERS 决定(默认)
    *  - due      按截止时间升序:有截止时间的在前(由早到晚),无截止时间的排在末尾;
    *             同一截止时间仍按 createdAt 升序,保证顺序稳定。
-   * 缺省/非法模式一律回落到 priority,保持原有列表观感不变。
+   *  - created  按创建时间从新到旧,同一时间按 id 升序,保证顺序稳定。
+   * 缺省/非法模式一律回落到 priority(desc),即仓库既有的默认列表观感。
    */
-  var SORT_MODES = { PRIORITY: "priority", DUE: "due" };
+  var SORT_MODES = { PRIORITY: "priority", DUE: "due", CREATED: "created" };
   var DEFAULT_SORT_MODE = SORT_MODES.PRIORITY;
 
   /**
@@ -233,8 +234,8 @@
   }
 
   /**
-   * 与服务端 SELECT 一致的排序:优先级从高到低,同级按 createdAt 升序。
-   * 返回新数组(稳定排序),不改动入参;用于本地写入后立即保持列表顺序。
+   * 优先级从高到低,同级按 createdAt 升序(与服务端 SELECT 排序一致)。
+   * 返回新数组(稳定排序),不改动入参。
    */
   function compareTodos(a, b) {
     var pa = normalizePriority(a && a.priority);
@@ -243,6 +244,25 @@
     var ca = a && typeof a.createdAt === "number" ? a.createdAt : 0;
     var cb = b && typeof b.createdAt === "number" ? b.createdAt : 0;
     return ca - cb;
+  }
+
+  /**
+   * 创建时间从新到旧(最新创建的在最前),createdAt 相同时按 id 升序兜底,
+   * 保证首屏、分页、增量同步与保存后重排的结果一致且稳定。
+   * 返回新数组(稳定排序),不改动入参。
+   */
+  function compareTodosByCreated(a, b) {
+    var ca = a && typeof a.createdAt === "number" && isFinite(a.createdAt) ? a.createdAt : 0;
+    var cb = b && typeof b.createdAt === "number" && isFinite(b.createdAt) ? b.createdAt : 0;
+    if (ca !== cb) return cb - ca;
+    var ia = a && a.id != null ? a.id : "";
+    var ib = b && b.id != null ? b.id : "";
+    if (typeof ia === "number" && typeof ib === "number") return ia - ib;
+    var sa = String(ia);
+    var sb = String(ib);
+    if (sa < sb) return -1;
+    if (sa > sb) return 1;
+    return 0;
   }
 
   /** 优先级从低到高,同级仍按 createdAt 升序(前端 asc 视图排序) */
@@ -262,7 +282,9 @@
 
   /** 把任意输入归一化为合法排序维度;非法/缺失一律回落到默认的 priority */
   function normalizeSortMode(mode) {
-    return mode === SORT_MODES.DUE ? SORT_MODES.DUE : SORT_MODES.PRIORITY;
+    if (mode === SORT_MODES.DUE) return SORT_MODES.DUE;
+    if (mode === SORT_MODES.CREATED) return SORT_MODES.CREATED;
+    return SORT_MODES.PRIORITY;
   }
 
   /**
@@ -402,12 +424,16 @@
   /**
    * 按指定方向/维度排序(视图用,返回新数组,不改动入参)。
    *  - mode=due:始终按截止时间升序,null 末尾(忽略 order 方向)
+   *  - mode=created:始终按创建时间从新到旧(忽略 order 方向)
    *  - 其余/缺省:沿用原有 priority DESC/ASC 语义,保持向后兼容
    */
   function sortTodos(todos, order, mode) {
+    var normalizedMode = normalizeSortMode(mode);
     var compare;
-    if (normalizeSortMode(mode) === SORT_MODES.DUE) {
+    if (normalizedMode === SORT_MODES.DUE) {
       compare = compareTodosByDue;
+    } else if (normalizedMode === SORT_MODES.CREATED) {
+      compare = compareTodosByCreated;
     } else {
       compare =
         normalizeSortOrder(order) === SORT_ORDERS.ASC ? compareTodosAsc : compareTodos;
@@ -566,6 +592,7 @@
     compareTodos: compareTodos,
     compareTodosAsc: compareTodosAsc,
     compareTodosByDue: compareTodosByDue,
+    compareTodosByCreated: compareTodosByCreated,
     normalizeSortOrder: normalizeSortOrder,
     normalizeSortMode: normalizeSortMode,
     sortTodos: sortTodos,

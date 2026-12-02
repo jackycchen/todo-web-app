@@ -551,19 +551,53 @@ test("setPriority 修改优先级并返回新数组;无效值归一化为普通"
   assert.equal(core.setPriority(todos, "a", 99)[0].priority, core.PRIORITIES.NORMAL);
 });
 
-test("sortTodos:优先级从高到低,同级按 createdAt 升序", () => {
+test("sortTodos(created):按 createdAt 从新到旧,最新创建的在最前", () => {
   const todos = [
-    { id: "low", priority: 0, createdAt: 100 },
-    { id: "normal-late", priority: 1, createdAt: 300 },
-    { id: "high", priority: 2, createdAt: 200 },
-    { id: "normal-early", priority: 1, createdAt: 100 }
+    { id: "oldest", priority: core.PRIORITIES.HIGH, createdAt: 100 },
+    { id: "newest", priority: core.PRIORITIES.LOW, createdAt: 300 },
+    { id: "middle", priority: core.PRIORITIES.NORMAL, createdAt: 200 }
   ];
 
   assert.deepEqual(
-    core.sortTodos(todos).map((t) => t.id),
-    ["high", "normal-early", "normal-late", "low"]
+    core.sortTodos(todos, core.SORT_ORDERS.DESC, core.SORT_MODES.CREATED).map((t) => t.id),
+    ["newest", "middle", "oldest"]
   );
   assert.notStrictEqual(core.sortTodos(todos), todos, "返回新数组,不修改入参");
+});
+
+test("sortTodos:created 模式忽略 priority,只按 createdAt 倒序", () => {
+  const todos = [
+    { id: "a", priority: core.PRIORITIES.LOW, createdAt: 100 },
+    { id: "b", priority: core.PRIORITIES.HIGH, createdAt: 200 }
+  ];
+
+  const sortCreated = (list) =>
+    core.sortTodos(list, core.SORT_ORDERS.DESC, core.SORT_MODES.CREATED);
+  assert.deepEqual(sortCreated(todos).map((t) => t.id), ["b", "a"]);
+  assert.deepEqual(
+    sortCreated(todos.map((t) => ({ ...t, priority: core.PRIORITIES.HIGH }))).map((t) => t.id),
+    ["b", "a"]
+  );
+});
+
+test("sortTodos(created):createdAt 相同时按 id 升序兜底,保证顺序稳定", () => {
+  const todos = [
+    { id: "b", priority: core.PRIORITIES.LOW, createdAt: 100 },
+    { id: "c", priority: core.PRIORITIES.HIGH, createdAt: 100 },
+    { id: "a", priority: core.PRIORITIES.NORMAL, createdAt: 100 }
+  ];
+
+  const sortCreated = (list) =>
+    core.sortTodos(list, core.SORT_ORDERS.DESC, core.SORT_MODES.CREATED);
+  assert.deepEqual(
+    sortCreated(todos).map((t) => t.id),
+    ["a", "b", "c"]
+  );
+  // 重排后再次排序结果一致(稳定)
+  assert.deepEqual(
+    sortCreated(sortCreated(todos)).map((t) => t.id),
+    ["a", "b", "c"]
+  );
 });
 
 test("sortTodos(asc):优先级从低到高,同级仍按 createdAt 升序", () => {
@@ -718,9 +752,10 @@ test("sortTodos:非法/缺失 mode 回落到原有 priority 行为", () => {
   );
 });
 
-test("normalizeSortMode 只接受 due,其余回落 priority;默认模式为 priority", () => {
+test("normalizeSortMode:接受 due/created,其余回落 priority;默认模式为 priority", () => {
   assert.equal(core.DEFAULT_SORT_MODE, core.SORT_MODES.PRIORITY);
   assert.equal(core.normalizeSortMode("due"), "due");
+  assert.equal(core.normalizeSortMode("created"), "created");
   assert.equal(core.normalizeSortMode("priority"), "priority");
   assert.equal(core.normalizeSortMode("DESC"), "priority");
   assert.equal(core.normalizeSortMode(undefined), "priority");

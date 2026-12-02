@@ -16,11 +16,11 @@
   var currentSortOrder = core.SORT_ORDERS.DESC;
 
   /**
-   * 当前排序维度:due(默认,按截止时间升序,满足「列表按 dueAt 升序」的
-   * 产品口径)/ priority(按优先级,配合上方方向按钮)。
+   * 当前排序维度:created(默认,按创建时间从新到旧,承接 PR #51 的默认视图)/
+   * priority(按优先级,配合上方方向按钮)/ due(按截止时间升序)。
    * 同样是视图偏好,不影响 todos 本身或服务端顺序。
    */
-  var currentSortMode = core.SORT_MODES.DUE;
+  var currentSortMode = core.SORT_MODES.CREATED;
 
   /** 完成/淡出过渡时长(ms),需与 style.css 中的过渡时长保持一致 */
   var TRANSITION_MS = 350;
@@ -334,6 +334,7 @@
 
   function loadTodos() {
     return api.getTodos().then(function (items) {
+      // 保留服务端顺序作为基准;展示顺序由 getVisibleTodos 按当前排序偏好计算
       todos = core.sanitizeItems(items);
       lastSynced = todos.map(cloneItem);
       lastSyncAt = 0;
@@ -458,9 +459,8 @@
       });
     })).then(function () {
       // createdAt 由服务端时钟生成,可能与本机时钟不同;并发新建时服务端处理
-      // 顺序也可能与本地不同。这里按与服务端相同的规则(priority DESC,
-      // createdAt ASC)重排一次,避免刷新前后列表顺序跳变。
-      var sorted = core.sortTodos(todos);
+      // 顺序也可能与本地不同。这里按当前排序偏好重排一次,避免刷新前后顺序跳变。
+      var sorted = core.sortTodos(todos, currentSortOrder, currentSortMode);
       var orderChanged = sorted.some(function (t, i) {
         return t.id !== todos[i].id;
       });
@@ -639,8 +639,8 @@
     });
 
     if (changed) {
-      // 远端可能改变了优先级;保持与服务端一致的排序后再渲染
-      todos = core.sortTodos(todos);
+      // 远端新增/修改后按当前排序偏好重排,保证首屏、分页与同步口径一致。
+      todos = core.sortTodos(todos, currentSortOrder, currentSortMode);
       // 仅当用户主动加载过不止一页时,才跟随远端新增继续展开;
       // 否则保持一页上限,避免一次同步把大量条目全部塞进 DOM。
       if (wasShowingAll && visibleLimit > PAGE_SIZE) {
@@ -1100,7 +1100,7 @@
     var idx = findTodoIndex(item.id);
     if (idx >= 0) todos[idx] = item;
     else todos.push(item);
-    todos = core.sortTodos(todos);
+    todos = core.sortTodos(todos, currentSortOrder, currentSortMode);
 
     // 搜索态下数据源是搜索结果快照:同步投影,保证撤销后立即可见,
     // 随后 write 后的重新检索会再做一次权威校准。
@@ -1289,18 +1289,18 @@
       return;
     }
     var added = next[next.length - 1];
-    // 新增项默认「普通」,排序后它不一定在末尾,先记下 id 再排
-    todos = core.sortTodos(next);
+    // 先记下 id 再按当前排序偏好重排,便于展开到该条目所在的可见页
+    todos = core.sortTodos(next, currentSortOrder, currentSortMode);
     ensureTodoVisible(added.id);
     saveTodos();
     render();
   }
 
-  /** 修改优先级:本地立即按服务端同一规则重排,再提交(提交会刷新 updatedAt) */
+  /** 修改优先级:本地按当前排序偏好重排,再提交(提交会刷新 updatedAt) */
   function changePriority(id, priority) {
     var next = core.setPriority(todos, id, priority);
     if (next === todos) return; // id 不存在或优先级未变化
-    todos = core.sortTodos(next);
+    todos = core.sortTodos(next, currentSortOrder, currentSortMode);
     saveTodos();
     render();
   }
@@ -1731,8 +1731,13 @@
 
   /** 同步排序控件的选中态(复用 .is-active 样式)与 aria-pressed */
   function syncSortControls() {
-    // 截止时间模式固定高亮「截止时间」;优先级模式按当前方向高亮对应按钮
-    var activeKey = currentSortMode === core.SORT_MODES.DUE ? "due" : currentSortOrder;
+    // 截止时间/创建时间模式固定高亮对应按钮;优先级模式按当前方向高亮
+    var activeKey =
+      currentSortMode === core.SORT_MODES.DUE
+        ? "due"
+        : currentSortMode === core.SORT_MODES.CREATED
+          ? "created"
+          : currentSortOrder;
     sortButtons.forEach(function (btn) {
       var active = btn.dataset.sort === activeKey;
       btn.classList.toggle("is-active", active);
@@ -1786,12 +1791,18 @@
 
   /**
    * 切换排序方式:仅改变渲染顺序,不改动 todos、不发写请求、不持久化。
-   * sortKey 为按钮的 data-sort 值:desc / asc 表示优先级方向,due 表示截止时间升序。
+   * sortKey 为按钮的 data-sort 值:desc / asc 表示优先级方向,due 表示截止
+   * 时间升序,created 表示创建时间从新到旧。
    * 回到第一页;若正在编辑的条目被排到页外,自动展开到其所在页,
    * 以便 restoreEditMode 仍能恢复输入框与未提交文本。
    */
   function setSort(sortKey) {
-    var nextMode = sortKey === "due" ? core.SORT_MODES.DUE : core.SORT_MODES.PRIORITY;
+    var nextMode =
+      sortKey === "due"
+        ? core.SORT_MODES.DUE
+        : sortKey === "created"
+          ? core.SORT_MODES.CREATED
+          : core.SORT_MODES.PRIORITY;
     var nextOrder = core.normalizeSortOrder(sortKey);
     if (nextMode === currentSortMode && nextOrder === currentSortOrder) return;
     currentSortMode = nextMode;
