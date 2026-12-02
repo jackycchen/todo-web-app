@@ -301,6 +301,7 @@ body {
 .search-input,
 .todo-search {
   flex: 1;
+  min-width: 0;
   width: 100%;
   padding: 8px 36px 8px 12px;
   font-family: inherit;
@@ -308,7 +309,7 @@ body {
   color: var(--text);
   background: var(--card-bg);
   border: 1px solid var(--border);
-border-radius: 999px;
+  border-radius: 999px;
   box-shadow: var(--shadow);
   outline: none;
   transition: border-color 0.15s, box-shadow 0.15s;

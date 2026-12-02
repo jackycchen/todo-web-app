@@ -251,6 +251,8 @@ var dueInput = document.getElementById("todo-due-input");
     resetSearchState();
     // 退出登录后不应在下次进入时恢复上一次的编辑态
     editState = null;
+    // 搜索条件属于会话内的临时状态,登出/401 后一律清空
+    resetSearchState();
     authView.hidden = false;
     appView.hidden = true;
   }
