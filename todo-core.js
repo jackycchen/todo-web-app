@@ -50,6 +50,8 @@
    *             同一截止时间仍按 createdAt 升序,保证顺序稳定。
    *  - created  按创建时间从新到旧,同一时间按 id 升序,保证顺序稳定。
    * 缺省/非法模式一律回落到 priority(desc),即仓库既有的默认列表观感。
+   * 注意:应用层(todo.js)的初始视图是 created(按创建时间倒序),调用方
+   * 始终显式传入 mode;这里保留 priority 仅为兼容既有纯函数语义。
    */
   var SORT_MODES = { PRIORITY: "priority", DUE: "due", CREATED: "created" };
   var DEFAULT_SORT_MODE = SORT_MODES.PRIORITY;

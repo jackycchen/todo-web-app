@@ -245,6 +245,13 @@ function cookieHeader() {
   return [...cookieJar].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
+/**
+ * 在途 fetch 计数:flush/flushLong 依据它做条件等待,替代固定延时。
+ * installCookieAwareFetch 在发起请求前 +1,响应(成功或失败)后 finally -1。
+ */
+let inflightRequests = 0;
+const INFLIGHT_WAIT_TIMEOUT_MS = 5000;
+
 function installCookieAwareFetch() {
   const realFetch = global.fetch;
   global.fetch = async (input, init = {}) => {
@@ -253,9 +260,14 @@ function installCookieAwareFetch() {
       const cookie = cookieHeader();
       if (cookie) headers.set("cookie", cookie);
     }
-    const res = await realFetch(input, { ...init, headers });
-    for (const setCookie of res.headers.getSetCookie()) applySetCookie(setCookie);
-    return res;
+    inflightRequests += 1;
+    try {
+      const res = await realFetch(input, { ...init, headers });
+      for (const setCookie of res.headers.getSetCookie()) applySetCookie(setCookie);
+      return res;
+    } finally {
+      inflightRequests -= 1;
+    }
   };
 }
 
@@ -275,7 +287,7 @@ before(async () => {
   global.localStorage = localStorageShim;
   global.window.TODO_API_BASE = base;
   global.window.TODO_POLL_INTERVAL_MS = 150; // 测试中缩短轮询间隔
-global.window.TODO_OVERDUE_REFRESH_MS = 25; // 缩短过期标记刷新间隔,便于断言自动翻转
+  global.window.TODO_OVERDUE_REFRESH_MS = 25; // 缩短过期标记刷新间隔,便于断言自动翻转
   global.window.TODO_SEARCH_DEBOUNCE_MS = 0; // 关闭搜索防抖:输入即检索,断言更确定
   global.window.localStorage = localStorageShim;
   global.window.matchMedia = () => ({ matches: false });
@@ -301,7 +313,31 @@ after(async () => {
   }
 });
 
-const flush = () => new Promise((r) => setTimeout(r, 120));
+/**
+ * 条件等待:轮询在途 fetch 计数,直到它归零并连续保持空闲一小段时间再返回。
+ * 连续空闲窗口用于覆盖「一个响应回调里再发起下一个请求」的串行链路
+ * (如 保存 -> 写后重新检索、连续删除的串行队列),避免在两次请求的间隙提前返回。
+ * 最外层保留 5s 有界超时,异常情况下不会挂起。
+ */
+async function settleInflight(quietMs) {
+  const deadline = Date.now() + INFLIGHT_WAIT_TIMEOUT_MS;
+  let idleSince = null;
+  while (Date.now() < deadline) {
+    if (inflightRequests === 0) {
+      if (idleSince == null) idleSince = Date.now();
+      else if (Date.now() - idleSince >= quietMs) break;
+    } else {
+      idleSince = null;
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  // 收尾:让出若干轮宏任务/微任务,确保最后一批响应回调与渲染落地
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+const flush = () => settleInflight(60);
 
 /** 轮询等待某个条件成立,避免依赖固定延时导致用例在繁忙环境下偶发失败 */
 async function waitFor(predicate, message = "等待条件超时", timeoutMs = 4000) {
@@ -353,8 +389,8 @@ async function recordFetch(fn) {
   return calls;
 }
 
-/** 搜索涉及「保存 -> 重新检索」的串行请求,等待时间放宽一些 */
-const flushLong = () => new Promise((r) => setTimeout(r, 300));
+/** 搜索涉及「保存 -> 重新检索」的串行请求,空闲窗口放宽一些 */
+const flushLong = () => settleInflight(120);
 
 function clickTab(index) {
   authTabs[index].handlers.click[0]();
@@ -1918,6 +1954,80 @@ test("撤销删除:连续删除只保留一条提示,撤销仅恢复最近一条
   assert.equal(getElement("undo-toast").hidden, true);
 });
 
+test("撤销删除:恢复后保留截止时间,完成/改名不会把 dueAt 提交为 null", async () => {
+  await registerAndSeed("undo_due", []);
+  filterBtns[0].handlers.click[0](); // 全部
+  // 按创建时间倒序,保证索引稳定且不受优先级/截止时间视图影响
+  sortBtns[3].handlers.click[0]();
+
+  const dueInputValue = core.dueAtToInputValue(Date.now() + 24 * 60 * 60 * 1000);
+  const expectedDue = core.dueInputToDueAt(dueInputValue);
+  assert.ok(expectedDue > Date.now(), "测试用截止时间应在未来");
+
+  fillInput("todo-input", "撤销保留截止");
+  fillInput("todo-due-input", dueInputValue);
+  submitForm("todo-form");
+  await flushLong();
+
+  const findLi = (text) =>
+    getElement("todo-list").children.find((li) => li.children[1].textContent === text);
+  const dueBadgeOf = (li) => li.children.find((c) => c.classList.contains("todo-due"));
+
+  let li = findLi("撤销保留截止");
+  assert.ok(li, "应渲染新建的待办");
+  let badge = dueBadgeOf(li);
+  assert.ok(badge, "新建后应展示截止时间");
+  const badgeText = badge.textContent;
+  assert.match(badgeText, /^截止 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+  // 经 UI 删除后再撤销:截止时间必须原样回到列表
+  clickDelete(0);
+  await flush();
+  assert.equal(findLi("撤销保留截止"), undefined, "删除后条目应从列表移除");
+  assert.equal(getElement("undo-toast").hidden, false, "删除后应显示撤销提示");
+
+  getElement("undo-btn").handlers.click[0]();
+  await flushLong();
+
+  li = findLi("撤销保留截止");
+  assert.ok(li, "撤销后条目应恢复");
+  badge = dueBadgeOf(li);
+  assert.ok(badge, "撤销恢复后仍应展示截止时间");
+  assert.equal(badge.textContent, badgeText, "撤销恢复后的截止时间文案应与删除前一致");
+
+  let serverList = await (await fetch(`${base}/api/todos`)).json();
+  assert.equal(
+    serverList.find((t) => t.text === "撤销保留截止").dueAt,
+    expectedDue,
+    "撤销恢复后服务端 dueAt 不应丢失"
+  );
+
+  // 切换完成状态 + 修改文本:若恢复时本地丢了 dueAt,这里会把 dueAt:null 提交上去
+  const idxBefore = renderedItems().findIndex((i) => i.text === "撤销保留截止");
+  clickCheckbox(idxBefore);
+  await flushLong();
+
+  const idxAfter = renderedItems().findIndex((i) => i.text === "撤销保留截止");
+  const { editor } = startEditing(idxAfter);
+  editor.value = "撤销保留截止-改名";
+  editor.handlers.input[0]();
+  editor.handlers.blur[0]({});
+  await flushLong();
+
+  const token = await loginToken("undo_due");
+  serverList = await (
+    await fetch(`${base}/api/todos`, { headers: { Authorization: "Bearer " + token } })
+  ).json();
+  const updated = serverList.find((t) => t.text === "撤销保留截止-改名");
+  assert.ok(updated, "改名应持久化");
+  assert.equal(updated.completed, true, "完成状态应持久化");
+  assert.equal(
+    updated.dueAt,
+    expectedDue,
+    "完成/改名后服务端 dueAt 仍应等于原值,而不是 null"
+  );
+});
+
 test("撤销删除:登出后清理撤销入口,点击不再发起恢复请求", async () => {
   await registerAndSeed("undo_logout", ["登出前删除"]);
   filterBtns[0].handlers.click[0]();
@@ -2340,6 +2450,48 @@ test("关键字搜索:输入即检索,与三态筛选组合,清空恢复全量�
   } finally {
     recorder.restore();
   }
+});
+
+test("关键字搜索:200ms 防抖窗口内连续输入只合并为一次检索", async () => {
+  await seedUser("debounce48", ["防抖牛奶", "防抖面包"]);
+
+  // 全局默认关闭防抖以保证多数用例断言确定;这里临时恢复生产默认值,
+  // 覆盖「输入 -> 防抖 -> 只检索最后一次关键字」的真实分支。
+  window.TODO_SEARCH_DEBOUNCE_MS = 200;
+  const recorder = recordFetchUrls();
+  try {
+    typeSearch("防");
+    typeSearch("防抖");
+
+    // 防抖窗口内不应发起检索(轮询请求不带 q,不计入)
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(recorder.qRequests().length, 0, "防抖窗口内不应立即发起检索");
+
+    await waitFor(
+      () => recorder.qRequests().length === 1,
+      "防抖到期后应发起一次检索"
+    );
+    assert.match(
+      recorder.qRequests()[0],
+      new RegExp(`q=${encodeURIComponent("防抖")}(&|$)`),
+      "应只检索最后一次输入的关键字"
+    );
+    await waitFor(
+      () => renderedItems().map((i) => i.text).join("|") === "防抖面包|防抖牛奶",
+      "防抖结束后的检索结果应渲染(创建时间倒序)"
+    );
+
+    // 再观察一小段时间:不应补发第一次输入的检索
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(recorder.qRequests().length, 1, "连续输入只应合并为一次检索");
+  } finally {
+    recorder.restore();
+    window.TODO_SEARCH_DEBOUNCE_MS = 0;
+  }
+
+  // 收尾:清空搜索,恢复普通列表
+  getElement("search-clear-btn").handlers.click[0]();
+  await flush();
 });
 
 test("关键字搜索:回车立即检索,q 与 since 互斥,搜索态写操作不影响未命中项", async () => {

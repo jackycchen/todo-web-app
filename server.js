@@ -360,7 +360,7 @@ function createApp(options = {}) {
   // 登录失败按「IP|用户名」计数,注册失败按 IP 计数
   const loginFailures = createFailureWindow({ windowMs: rateLimit.windowMs, now });
   const registrationFailures = createFailureWindow({ windowMs: rateLimit.windowMs, now });
-// 写操作按已鉴权用户计数,POST/PATCH/DELETE /api/todos 与 restore 共用同一个桶
+  // 写操作按已鉴权用户计数,POST/PATCH/DELETE /api/todos 与 restore 共用同一个桶
   const writeAttempts = createFailureWindow({ windowMs: rateLimit.windowMs, now });
   // 关闭状态由 startServer/setupGracefulShutdown 注入并共享,
   // 健康检查据此在排空期间返回 503,在途请求计数用于关闭日志。

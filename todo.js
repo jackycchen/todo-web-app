@@ -86,14 +86,14 @@
 
   /**
    * 搜索输入防抖时长(ms):默认 200ms,可通过 window.TODO_SEARCH_DEBOUNCE_MS 覆盖。
-   * 设为 0 时输入即检索(测试用),避免等待定时器。
+   * 每次输入时动态读取:设为 0 时输入即检索(测试用),也可在用例内临时调大,
+   * 以便覆盖真实的防抖分支而不必重新加载脚本。
    */
-  var configuredSearchDebounce =
-    typeof window !== "undefined" ? Number(window.TODO_SEARCH_DEBOUNCE_MS) : NaN;
-  var SEARCH_DEBOUNCE_MS =
-    Number.isFinite(configuredSearchDebounce) && configuredSearchDebounce >= 0
-      ? Math.floor(configuredSearchDebounce)
-      : 200;
+  function readSearchDebounceMs() {
+    var configured =
+      typeof window !== "undefined" ? Number(window.TODO_SEARCH_DEBOUNCE_MS) : NaN;
+    return Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 200;
+  }
 
   /** 同步提示("已在其他设备更新")的展示时长 */
   var NOTICE_MS = 4000;
@@ -168,7 +168,7 @@
 
   var form = document.getElementById("todo-form");
   var input = document.getElementById("todo-input");
-var dueInput = document.getElementById("todo-due-input");
+  var dueInput = document.getElementById("todo-due-input");
   var dueError = document.getElementById("todo-due-error");
   var searchInput = document.getElementById("todo-search");
   var searchClearBtn = document.getElementById("search-clear-btn");
@@ -246,9 +246,8 @@ var dueInput = document.getElementById("todo-due-input");
     stopOverdueRefresh();
     resetClearConfirm(false);
     hideClearStatus();
-// 登出/会话失效后不应保留上一个账号的撤销入口,也要清空搜索状态
+    // 登出/会话失效后不应保留上一个账号的撤销入口,也要清空搜索状态
     resetUndo();
-    resetSearchState();
     // 退出登录后不应在下次进入时恢复上一次的编辑态
     editState = null;
     // 搜索条件属于会话内的临时状态,登出/401 后一律清空
@@ -258,6 +257,12 @@ var dueInput = document.getElementById("todo-due-input");
   }
 
   function showApp(username) {
+    // loadTodos 是异步的:先清空上一账号的数据并立即重绘,
+    // 否则登录/注册瞬间主视图会短暂显示上一个账号的待办。
+    todos = [];
+    lastSynced = [];
+    lastSyncAt = 0;
+    visibleLimit = PAGE_SIZE;
     authView.hidden = true;
     appView.hidden = false;
     startOverdueRefresh();
@@ -266,6 +271,7 @@ var dueInput = document.getElementById("todo-due-input");
     if (currentUser) currentUser.textContent = username || "";
     // 切换账号后不应沿用上一账号的搜索条件、结果与撤销入口
     resetUndo();
+    render();
     return loadTodos().then(function (items) {
       startPolling();
       return items;
@@ -377,7 +383,7 @@ var dueInput = document.getElementById("todo-due-input");
       })
       .then(function () {
         saveInFlight -= 1;
-// 搜索态下写操作会改变命中集合(新增/改名/完成/删除),
+        // 搜索态下写操作会改变命中集合(新增/改名/完成/删除),
         // 写队列排空后重新检索校准;非搜索态无需额外请求
         if (saveInFlight === 0 && isSearching() && isLoggedIn()) runSearch(searchKeyword, true);
       });
@@ -542,8 +548,6 @@ var dueInput = document.getElementById("todo-due-input");
     // 搜索态早退:保证 q 与 since 永不同时出现
     if (isSearching()) return;
     if (!api || document.hidden || pollInFlight || saveInFlight > 0 || !isLoggedIn()) return;
-    // 搜索期间不发起增量(since)轮询:q 与 since 互斥
-    if (isSearching()) return;
     pollInFlight = true;
     api.getTodos(lastSyncAt)
       .then(function (changes) {
@@ -871,14 +875,15 @@ var dueInput = document.getElementById("todo-due-input");
       return;
     }
 
-    if (SEARCH_DEBOUNCE_MS <= 0) {
+    var debounceMs = readSearchDebounceMs();
+    if (debounceMs <= 0) {
       runSearch(keyword);
       return;
     }
     searchTimer = window.setTimeout(function () {
       searchTimer = null;
       runSearch(keyword);
-    }, SEARCH_DEBOUNCE_MS);
+    }, debounceMs);
     if (searchTimer && typeof searchTimer.unref === "function") searchTimer.unref();
   }
 
@@ -1150,10 +1155,15 @@ var dueInput = document.getElementById("todo-due-input");
       text: typeof serverItem.text === "string" ? serverItem.text : "",
       completed: !!serverItem.completed,
       priority: core.normalizePriority(serverItem.priority),
+      // 恢复时同样要带回截止时间:否则本地条目缺少 dueAt,
+      // 后续任何更新(完成/改名)都会把它当成「已清除」而向服务端提交 dueAt:null
+      dueAt: core.normalizeDueAt(serverItem.dueAt),
       createdAt: serverItem.createdAt,
       updatedAt: serverItem.updatedAt
     };
     trackUpdatedAt(item.updatedAt);
+    // setLastSyncedItem 内部走 cloneItem,会一并保留 dueAt,
+    // 保证下一次 doSaveTodos 的差异计算不会把 dueAt 误判为变更
     setLastSyncedItem(item);
 
     var idx = findTodoIndex(item.id);
