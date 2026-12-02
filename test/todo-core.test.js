@@ -614,3 +614,235 @@ test("sanitizeItems 为缺失/非法 priority 的数据补默认「普通」", (
 
   assert.deepEqual(clean.map((t) => t.priority), [1, 1, 2]);
 });
+
+/* ---------- 截止时间(dueAt) ---------- */
+
+test("normalizeDueAt 只接受 0~DUE_AT_MAX 的整数毫秒,其余返回 null", () => {
+  assert.equal(core.normalizeDueAt(0), 0);
+  assert.equal(core.normalizeDueAt(1700000000000), 1700000000000);
+  assert.equal(core.normalizeDueAt(core.DUE_AT_MAX), core.DUE_AT_MAX, "上界本身合法");
+
+  for (const bad of [
+    -1,
+    1.5,
+    NaN,
+    Infinity,
+    -Infinity,
+    "1700000000000",
+    null,
+    undefined,
+    true,
+    {},
+    core.DUE_AT_MAX + 1,
+    8_640_000_000_000_001, // 略微超出 Date 可表示上限
+    9_000_000_000_000_000, // 仍在安全整数内,但年份已到五位
+    Number.MAX_SAFE_INTEGER,
+    Number.MAX_SAFE_INTEGER + 2
+  ]) {
+    assert.equal(core.normalizeDueAt(bad), null, `normalizeDueAt(${String(bad)}) 应为 null`);
+  }
+});
+
+test("isValidDueAt 与 DUE_AT_MAX 边界一致", () => {
+  assert.equal(core.isValidDueAt(0), true);
+  assert.equal(core.isValidDueAt(core.DUE_AT_MAX), true);
+  assert.equal(core.isValidDueAt(core.DUE_AT_MAX + 1), false);
+  assert.equal(core.isValidDueAt(-1), false);
+  assert.equal(core.isValidDueAt(0.5), false);
+  assert.equal(core.isValidDueAt("0"), false);
+  assert.equal(core.isValidDueAt(null), false);
+  assert.match(core.DUE_AT_ERROR, /dueAt/);
+  assert.ok(core.DUE_AT_MAX < 8_640_000_000_000_000, "上界应落在 Date 可表示范围内");
+});
+
+test("isOverdue:未完成且 dueAt 严格早于 now 才算过期", () => {
+  const now = 1_700_000_000_000;
+
+  assert.equal(core.isOverdue({ completed: false, dueAt: now - 1 }, now), true);
+  assert.equal(core.isOverdue({ completed: false, dueAt: now }, now), false, "相等不算过期");
+  assert.equal(core.isOverdue({ completed: false, dueAt: now + 1 }, now), false);
+  assert.equal(core.isOverdue({ completed: true, dueAt: now - 1 }, now), false, "已完成不算过期");
+  assert.equal(core.isOverdue({ completed: false }, now), false, "无截止时间不算过期");
+  assert.equal(core.isOverdue({ completed: false, dueAt: "1" }, now), false, "非法值不算过期");
+  assert.equal(core.isOverdue(null, now), false);
+  assert.equal(core.isOverdue(undefined, now), false);
+});
+
+test("isOverdue:now 缺失时使用当前时间", () => {
+  const realNow = Date.now();
+  assert.equal(core.isOverdue({ completed: false, dueAt: realNow - 60_000 }), true);
+  assert.equal(core.isOverdue({ completed: false, dueAt: realNow + 60_000 }), false);
+});
+
+test("sortTodos(due):截止时间升序,无截止时间排最后,同值按 createdAt 升序", () => {
+  const todos = [
+    { id: "none-late", createdAt: 500, priority: 2 },
+    { id: "later", createdAt: 100, dueAt: 3000 },
+    { id: "earlier-late-created", createdAt: 200, dueAt: 1000 },
+    { id: "none-early", createdAt: 100, priority: 0 },
+    { id: "earlier-early-created", createdAt: 50, dueAt: 1000 }
+  ];
+
+  assert.deepEqual(
+    core.sortTodos(todos, core.SORT_ORDERS.DESC, core.SORT_MODES.DUE).map((t) => t.id),
+    ["earlier-early-created", "earlier-late-created", "later", "none-early", "none-late"]
+  );
+  assert.deepEqual(
+    core.sortTodos(todos, core.SORT_ORDERS.ASC, core.SORT_MODES.DUE).map((t) => t.id),
+    ["earlier-early-created", "earlier-late-created", "later", "none-early", "none-late"],
+    "due 模式固定升序,不受 priority 方向影响"
+  );
+  assert.deepEqual(
+    todos.map((t) => t.id),
+    ["none-late", "later", "earlier-late-created", "none-early", "earlier-early-created"],
+    "排序只作用于副本"
+  );
+});
+
+test("sortTodos:非法/缺失 mode 回落到原有 priority 行为", () => {
+  const todos = [
+    { id: "low", priority: 0, createdAt: 100 },
+    { id: "high", priority: 2, createdAt: 200 },
+    { id: "normal", priority: 1, createdAt: 150 }
+  ];
+
+  const legacy = core.sortTodos(todos);
+  for (const mode of [undefined, null, "bogus", "", 42]) {
+    assert.deepEqual(core.sortTodos(todos, undefined, mode), legacy);
+  }
+  assert.deepEqual(legacy.map((t) => t.id), ["high", "normal", "low"]);
+  assert.deepEqual(
+    core.sortTodos(todos, core.SORT_ORDERS.ASC, "bogus").map((t) => t.id),
+    ["low", "normal", "high"],
+    "非法 mode 时 order 仍按原有 asc 语义生效"
+  );
+});
+
+test("normalizeSortMode 只接受 due,其余回落 priority;默认模式为 priority", () => {
+  assert.equal(core.DEFAULT_SORT_MODE, core.SORT_MODES.PRIORITY);
+  assert.equal(core.normalizeSortMode("due"), "due");
+  assert.equal(core.normalizeSortMode("priority"), "priority");
+  assert.equal(core.normalizeSortMode("DESC"), "priority");
+  assert.equal(core.normalizeSortMode(undefined), "priority");
+  assert.equal(core.normalizeSortMode(null), "priority");
+});
+
+test("dueAt 在创建与各种就地更新中透传,不会静默丢失", () => {
+  const due = 1_700_000_000_000;
+  const created = core.createTodo("带截止时间", core.PRIORITIES.HIGH, due);
+  assert.equal(created.dueAt, due);
+  assert.equal(core.createTodo("无截止时间").dueAt, null, "缺省为 null");
+  assert.equal(core.createTodo("非法截止时间", undefined, "x").dueAt, null);
+
+  const added = core.addTodo([], "新增带截止时间", due);
+  assert.equal(added[0].dueAt, due);
+  assert.equal(core.addTodo([], "新增无截止时间")[0].dueAt, null);
+
+  const todos = [
+    { id: "a", text: "任务", completed: false, priority: 1, dueAt: due, createdAt: 1 }
+  ];
+
+  assert.equal(core.toggleTodo(todos, "a")[0].dueAt, due, "切换完成态不应丢失截止时间");
+  assert.equal(core.editTodo(todos, "a", "改名")[0].dueAt, due, "编辑文本不应丢失截止时间");
+  assert.equal(
+    core.setPriority(todos, "a", core.PRIORITIES.LOW)[0].dueAt,
+    due,
+    "修改优先级不应丢失截止时间"
+  );
+  assert.equal(core.sanitizeItems(todos)[0].dueAt, due, "sanitizeItems 应保留合法截止时间");
+  assert.equal(
+    core.sanitizeItems([{ id: "b", text: "非法", dueAt: -5 }])[0].dueAt,
+    null,
+    "sanitizeItems 应把非法截止时间归一化为 null"
+  );
+});
+
+test("setDueAt 设置/修改/清除截止时间;未变化或 id 不存在时返回原引用", () => {
+  const todos = [
+    { id: "a", text: "任务", completed: false, priority: 1, dueAt: 1000, createdAt: 1 },
+    { id: "b", text: "另一条", completed: false, priority: 1, dueAt: null, createdAt: 2 }
+  ];
+
+  const changed = core.setDueAt(todos, "a", 2000);
+  assert.notStrictEqual(changed, todos);
+  assert.equal(changed[0].dueAt, 2000);
+  assert.equal(changed[1].dueAt, null, "其他项不受影响");
+  assert.equal(todos[0].dueAt, 1000, "不修改入参");
+
+  assert.strictEqual(core.setDueAt(changed, "a", 2000), changed, "值未变化返回原引用");
+  assert.strictEqual(core.setDueAt(todos, "no-such-id", 1), todos, "id 不存在返回原引用");
+
+  const cleared = core.setDueAt(todos, "a", null);
+  assert.equal(cleared[0].dueAt, null, "null 表示清除");
+  assert.equal(core.setDueAt(todos, "a", -1)[0].dueAt, null, "非法值等价于清除");
+});
+
+test("formatDueAt / dueInputToDueAt / dueAtToInputValue 往返一致", () => {
+  assert.equal(core.formatDueAt(null), null);
+  assert.equal(core.formatDueAt(1.5), null);
+
+  // 用本地时间构造,断言与时区无关
+  const date = new Date(2024, 0, 2, 3, 4, 0, 0);
+  assert.equal(core.formatDueAt(date.getTime()), "2024-01-02 03:04");
+  assert.equal(core.dueAtToInputValue(date.getTime()), "2024-01-02T03:04");
+  assert.equal(core.dueInputToDueAt("2024-01-02T03:04"), date.getTime());
+  assert.equal(core.dueInputToDueAt(core.dueAtToInputValue(date.getTime())), date.getTime());
+  assert.equal(core.dueAtToInputValue(null), "");
+
+  assert.equal(core.dueInputToDueAt(""), null);
+  assert.equal(core.dueInputToDueAt("   "), null);
+  assert.equal(core.dueInputToDueAt("2024-02-30T10:00"), null, "不存在的日期应被拒绝");
+  assert.equal(core.dueInputToDueAt("not-a-date"), null);
+  assert.equal(core.dueInputToDueAt(123), null);
+});
+
+test("dueAt 往返对称:含秒/毫秒、年份上界与超范围值", () => {
+  // 含秒/毫秒的合法 dueAt:输入框只有分钟精度,往返只能落到整分
+  const withSeconds = new Date(2024, 0, 2, 3, 4, 5, 678).getTime();
+  assert.equal(core.dueAtToInputValue(withSeconds), "2024-01-02T03:04");
+  const minute = core.dueInputToDueAt("2024-01-02T03:04");
+  assert.equal(minute, new Date(2024, 0, 2, 3, 4, 0, 0).getTime());
+  assert.notEqual(minute, withSeconds, "分钟精度往返会丢弃秒/毫秒,调用方需据此判断是否改动");
+
+  // 上界:年份始终为四位,不会产生 Invalid Date 或五位年份
+  const maxText = core.formatDueAt(core.DUE_AT_MAX);
+  assert.match(maxText, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  const maxInput = core.dueAtToInputValue(core.DUE_AT_MAX);
+  assert.match(maxInput, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, "输入值年份必须是四位");
+  const roundTrip = core.dueInputToDueAt(maxInput);
+  assert.notEqual(roundTrip, null);
+  assert.ok(roundTrip <= core.DUE_AT_MAX, "往返后不得超过上界");
+
+  // 超范围值(仍在安全整数/Date 范围内)一律视为无截止时间,
+  // 不渲染「截止 null」,也不产生非法输入值
+  for (const huge of [
+    core.DUE_AT_MAX + 1,
+    8_640_000_000_000_001,
+    9_000_000_000_000_000
+  ]) {
+    assert.equal(core.normalizeDueAt(huge), null);
+    assert.equal(core.formatDueAt(huge), null);
+    assert.equal(core.dueAtToInputValue(huge), "");
+  }
+  assert.equal(core.formatDueAt(8_640_000_000_000_000), null);
+});
+
+test("getDueBadge:过期时无障碍标签同时包含「已过期」与具体时间", () => {
+  const due = new Date(2024, 0, 2, 3, 4).getTime();
+  const overdue = core.getDueBadge({ completed: false, dueAt: due }, due + 60_000);
+  assert.equal(overdue.text, "2024-01-02 03:04");
+  assert.equal(overdue.overdue, true);
+  assert.match(overdue.ariaLabel, /已过期/);
+  assert.match(overdue.ariaLabel, /2024-01-02 03:04/, "读屏也应听到具体截止时间");
+
+  const future = core.getDueBadge({ completed: false, dueAt: due }, due - 1);
+  assert.equal(future.overdue, false);
+  assert.equal(future.ariaLabel, "截止 2024-01-02 03:04");
+
+  const completed = core.getDueBadge({ completed: true, dueAt: due }, due + 60_000);
+  assert.equal(completed.overdue, false, "已完成不算过期");
+
+  assert.equal(core.getDueBadge({ completed: false, dueAt: null }), null);
+  assert.equal(core.getDueBadge({ completed: false, dueAt: core.DUE_AT_MAX + 1 }), null);
+  assert.equal(core.getDueBadge(null), null);
+});

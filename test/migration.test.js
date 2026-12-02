@@ -63,6 +63,7 @@ test("旧库迁移:新增 updated_at/deleted 列并回填 updatedAt", () => {
     assert.equal(items[0].updatedAt, 1234567890123, "updatedAt 应回填为 created_at");
     assert.equal(items[0].deleted, false);
     assert.equal(items[0].priority, 1, "旧数据迁移后优先级应默认「普通」");
+    assert.equal(items[0].dueAt, null, "旧库补 due_at 列后既有条目应无截止时间");
 
     // 旧数据也要能被增量接口拉到
     const changes = store.getChangedTodos(1, 0);
@@ -75,13 +76,88 @@ test("旧库迁移:新增 updated_at/deleted 列并回填 updatedAt", () => {
       id: "new-todo",
       text: "新数据",
       completed: false,
+      dueAt: 1700000000000,
       createdAt: 1234567890124
     });
     assert.ok(Number.isSafeInteger(inserted.updatedAt));
     assert.ok(inserted.updatedAt > inserted.createdAt);
     assert.equal(inserted.priority, 1, "未指定优先级时默认「普通」");
+    assert.equal(inserted.dueAt, 1700000000000, "迁移后的库可以写入截止时间");
+    assert.equal(store.getTodo(1, "new-todo").dueAt, 1700000000000);
+
+    // 迁移后的库同样拒绝无法用 datetime-local 往返的超范围截止时间
+    const overRange = store.insertTodo(1, {
+      id: "over-range",
+      text: "超范围截止",
+      completed: false,
+      dueAt: 253370764800000,
+      createdAt: 1234567890125
+    });
+    assert.equal(overRange.dueAt, null, "超出上界的值在写入时归一化为 NULL");
   } finally {
     store.close();
+    cleanup(dbPath);
+  }
+});
+
+test("已迁移的库再次 openDb 保持幂等:不重复补列、数据与列定义不变", () => {
+  const dbPath = path.join(os.tmpdir(), `todo-migrate-idem-${process.pid}-${Date.now()}.db`);
+  cleanup(dbPath);
+
+  try {
+    // 首次打开:新建库并写入含截止时间的数据
+    const first = openDb(dbPath);
+    const userId = first.createUser("idem", "x", 1000);
+    const written = first.insertTodo(userId, {
+      id: "idem-1",
+      text: "持久化条目",
+      completed: false,
+      dueAt: 1700000000000,
+      createdAt: 2000
+    });
+    first.close();
+
+    // 重复打开已迁移的库:不应报错,也不应丢失或改写既有数据
+    for (let i = 0; i < 2; i++) {
+      const reopened = openDb(dbPath);
+      const items = reopened.getTodos(userId);
+      assert.equal(items.length, 1, "重复打开后数据仍在");
+      assert.equal(items[0].id, "idem-1");
+      assert.equal(items[0].dueAt, 1700000000000, "due_at 列内容保持原值");
+      assert.equal(items[0].priority, 1);
+      assert.equal(
+        items[0].updatedAt,
+        written.updatedAt,
+        "回填/同步时间戳不会被后续打开改写"
+      );
+      reopened.close();
+    }
+
+    // 列定义不重复(ALTER 只应在首次迁移时执行)
+    const raw = new DatabaseSync(dbPath);
+    const columns = raw.prepare("PRAGMA table_info(todos)").all().map((c) => c.name);
+    raw.close();
+    for (const name of ["updated_at", "deleted", "priority", "due_at"]) {
+      assert.equal(
+        columns.filter((c) => c === name).length,
+        1,
+        `${name} 列应恰好存在一次`
+      );
+    }
+
+    // 迁移后的库仍可正常写入并读回 dueAt
+    const final = openDb(dbPath);
+    const inserted = final.insertTodo(userId, {
+      id: "idem-2",
+      text: "再次写入",
+      completed: false,
+      dueAt: 1800000000000,
+      createdAt: 3000
+    });
+    assert.equal(inserted.dueAt, 1800000000000);
+    assert.equal(final.getTodo(userId, "idem-2").dueAt, 1800000000000);
+    final.close();
+  } finally {
     cleanup(dbPath);
   }
 });
