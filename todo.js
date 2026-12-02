@@ -92,7 +92,7 @@
     typeof window !== "undefined" ? Number(window.TODO_SEARCH_DEBOUNCE_MS) : NaN;
   var SEARCH_DEBOUNCE_MS =
     Number.isFinite(configuredSearchDebounce) && configuredSearchDebounce >= 0
-      ? configuredSearchDebounce
+      ? Math.floor(configuredSearchDebounce)
       : 200;
 
   /** 同步提示("已在其他设备更新")的展示时长 */
@@ -127,6 +127,8 @@
   var searchSeq = 0;
   var searchTimer = null;
   var searchError = null;
+  var searchLoading = false;
+  var searchComposing = false;
 
   /** 「清除已完成」的二次确认状态 */
   var clearConfirming = false;
@@ -166,8 +168,11 @@
 
   var form = document.getElementById("todo-form");
   var input = document.getElementById("todo-input");
-  var dueInput = document.getElementById("todo-due-input");
+var dueInput = document.getElementById("todo-due-input");
   var dueError = document.getElementById("todo-due-error");
+  var searchInput = document.getElementById("todo-search");
+  var searchClearBtn = document.getElementById("search-clear-btn");
+  var searchStatus = document.getElementById("search-status");
   var list = document.getElementById("todo-list");
   var statsCompleted = document.getElementById("stats-completed");
   var statsTotal = document.getElementById("stats-total");
@@ -193,7 +198,6 @@
   var remainingCountNumber = document.getElementById("remaining-count-number");
   var clearCompletedBtn = document.getElementById("clear-completed-btn");
   var clearStatus = document.getElementById("clear-status");
-  var searchInput = document.getElementById("todo-search");
   var undoBar = document.getElementById("undo-toast");
   var undoText = document.getElementById("undo-toast-text");
   var undoBtn = document.getElementById("undo-btn");
@@ -242,7 +246,7 @@
     stopOverdueRefresh();
     resetClearConfirm(false);
     hideClearStatus();
-    // 登出/会话失效后不应保留上一个账号的撤销入口
+// 登出/会话失效后不应保留上一个账号的撤销入口,也要清空搜索状态
     resetUndo();
     resetSearchState();
     // 退出登录后不应在下次进入时恢复上一次的编辑态
@@ -255,10 +259,11 @@
     authView.hidden = true;
     appView.hidden = false;
     startOverdueRefresh();
+    // 每次进入主视图都从未搜索开始
+    resetSearchState();
     if (currentUser) currentUser.textContent = username || "";
     // 切换账号后不应沿用上一账号的搜索条件、结果与撤销入口
     resetUndo();
-    resetSearchState();
     return loadTodos().then(function (items) {
       startPolling();
       return items;
@@ -370,8 +375,9 @@
       })
       .then(function () {
         saveInFlight -= 1;
-        // 搜索态下写操作会改变命中集合(新增/改名/完成/删除),写后重新检索校准
-        if (isSearching()) runSearch(searchKeyword, true);
+// 搜索态下写操作会改变命中集合(新增/改名/完成/删除),
+        // 写队列排空后重新检索校准;非搜索态无需额外请求
+        if (saveInFlight === 0 && isSearching() && isLoggedIn()) runSearch(searchKeyword, true);
       });
     return saveQueue;
   }
@@ -534,11 +540,15 @@
     // 搜索态早退:保证 q 与 since 永不同时出现
     if (isSearching()) return;
     if (!api || document.hidden || pollInFlight || saveInFlight > 0 || !isLoggedIn()) return;
+    // 搜索期间不发起增量(since)轮询:q 与 since 互斥
+    if (isSearching()) return;
     pollInFlight = true;
     api.getTodos(lastSyncAt)
       .then(function (changes) {
         // 请求期间可能已登出/切到登录页,避免把数据写回已关闭的视图
         if (!isLoggedIn()) return;
+        // 请求期间可能已进入搜索态:丢弃在途的增量响应,避免污染检索结果集
+        if (isSearching()) return;
         applyRemoteChanges(changes);
       })
       .catch(function (err) {
@@ -675,8 +685,10 @@
         // 页面隐藏期间可能已跨过截止时间:恢复可见时立即就地补刷过期标记
         refreshOverdueMarks();
         startOverdueRefresh();
-        startPolling();
-        pollTodos();
+        if (!isSearching()) {
+          startPolling();
+          pollTodos();
+        }
       }
     });
   }
@@ -701,7 +713,40 @@
     searchKeyword = "";
     searchResults = [];
     searchError = null;
+    searchLoading = false;
+    searchComposing = false;
     if (searchInput) searchInput.value = "";
+    syncSearchClearButton();
+    renderSearchStatus();
+  }
+
+  /** 清除按钮:输入框有内容或正处于搜索态时可见 */
+  function syncSearchClearButton() {
+    if (!searchClearBtn) return;
+    var typed =
+      searchInput && typeof searchInput.value === "string"
+        ? core.normalizeSearchQuery(searchInput.value)
+        : "";
+    searchClearBtn.hidden = !(typed || isSearching());
+  }
+
+  /** 更新搜索状态区(aria-live),并同步清除按钮 */
+  function renderSearchStatus() {
+    syncSearchClearButton();
+    if (!searchStatus) return;
+    if (!isSearching()) {
+      searchStatus.textContent = "";
+      return;
+    }
+    var label = core.normalizeSearchQuery(searchKeyword);
+    if (searchError) {
+      searchStatus.textContent = "搜索失败:" + ((searchError && searchError.message) || "请求失败");
+    } else if (searchLoading) {
+      searchStatus.textContent = "正在搜索「" + label + "」…";
+    } else {
+      searchStatus.textContent =
+        "找到 " + projectSearchResults().length + " 项匹配「" + label + "」的待办";
+    }
   }
 
   /**
@@ -741,7 +786,7 @@
    * 搜索期间必须暂停 since 增量轮询:q 与 since 同时出现会被服务端拒绝(400)。
    */
   function runSearch(keyword, keepPage) {
-    var next = keyword == null ? "" : String(keyword).trim();
+    var next = core.normalizeSearchQuery(keyword);
     if (!next) return exitSearch();
 
     var keywordChanged = next !== searchKeyword;
@@ -753,6 +798,7 @@
     stopPolling();
 
     var seq = ++searchSeq;
+    searchLoading = true;
     // 先按当前状态渲染(切换关键字时立即隐藏上一关键字的结果)
     render();
 
@@ -761,12 +807,14 @@
       if (seq !== searchSeq || !isLoggedIn()) return;
       searchResults = core.sanitizeItems(items);
       searchError = null;
+      searchLoading = false;
       render();
     }).catch(function (err) {
       if (seq !== searchSeq) return;
       console.error("搜索待办失败:", err);
       searchResults = [];
-      searchError = err;
+      searchError = err || new Error("请求失败");
+      searchLoading = false;
       render();
     });
   }
@@ -786,12 +834,16 @@
     }
     if (!wasSearching) {
       searchError = null;
+      searchLoading = false;
+      syncSearchClearButton();
+      renderSearchStatus();
       return Promise.resolve();
     }
 
     searchKeyword = "";
     searchResults = [];
     searchError = null;
+    searchLoading = false;
     visibleLimit = PAGE_SIZE;
     render();
 
@@ -805,9 +857,11 @@
   /** 输入事件:防抖检索;纯空白/清空即退出搜索并恢复普通列表 */
   function onSearchInput() {
     if (!searchInput) return;
+    if (searchComposing) return;
     var raw = searchInput.value == null ? "" : String(searchInput.value);
-    var keyword = raw.trim();
+    var keyword = core.normalizeSearchQuery(raw);
     clearSearchTimer();
+    syncSearchClearButton();
 
     if (!keyword) {
       if (raw) searchInput.value = "";
@@ -830,10 +884,11 @@
   function onSearchKeydown(e) {
     if (!e) return;
     if (e.key === "Enter") {
+      if (searchComposing || e.isComposing || e.keyCode === 229) return;
       if (typeof e.preventDefault === "function") e.preventDefault();
       clearSearchTimer();
       var keyword = searchInput && searchInput.value != null
-        ? String(searchInput.value).trim()
+        ? core.normalizeSearchQuery(searchInput.value)
         : "";
       if (keyword) runSearch(keyword);
       else exitSearch();
@@ -885,6 +940,7 @@
 
     renderSummary();
     renderClearCompletedButton();
+    renderSearchStatus();
     updateEmptyState(visible.length);
     renderPagination(visible.length);
     restoreEditMode(page);
@@ -970,21 +1026,20 @@
     return overdue;
   }
 
-  /** 仅当存在已完成项时,才显示并启用"清除已完成";搜索态隐藏以规避误删 */
+  /**
+   * 仅当当前视图存在已完成项时,才显示并启用"清除已完成"。
+   * 搜索态只统计命中集,清除操作同样只作用于命中项(见 onClearCompletedClick)。
+   */
   function renderClearCompletedButton() {
     if (!clearCompletedBtn) return;
-    if (isSearching()) {
-      clearCompletedBtn.hidden = true;
-      clearCompletedBtn.disabled = true;
-      return;
-    }
-    var hasCompleted = todos.some(function (t) { return t.completed; });
+    var hasCompleted = getActiveTodos().some(function (t) { return t.completed; });
     clearCompletedBtn.hidden = !hasCompleted;
     clearCompletedBtn.disabled = !hasCompleted;
   }
 
   function renderSummary() {
-    var stats = core.getStats(todos);
+    // 搜索态统计按结果集口径展示,与列表内容保持一致
+    var stats = core.getStats(getActiveTodos());
     statsCompleted.textContent = stats.completed;
     statsTotal.textContent = stats.total;
     if (remainingCountNumber) remainingCountNumber.textContent = stats.remaining;
@@ -995,7 +1050,9 @@
   function updateClearButton(completedCount) {
     if (!clearCompletedBtn) return;
     var count =
-      typeof completedCount === "number" ? completedCount : core.getStats(todos).completed;
+      typeof completedCount === "number"
+        ? completedCount
+        : core.getStats(getActiveTodos()).completed;
 
     // 没有可清除项,或确认期间数据发生变化(新增/勾选/同步)时,取消确认态避免误删
     if (count <= 0 || (clearConfirming && count !== clearConfirmCount)) {
@@ -1166,16 +1223,13 @@
     // 搜索无匹配:复用现有空状态结构,展示搜索专用文案
     if (isSearching()) {
       var matches = projectSearchResults().length;
-      if (emptyStateTitle) {
-        emptyStateTitle.textContent =
-          matches > 0 ? "当前筛选下没有匹配的待办" : "没有找到匹配的待办";
-      }
+      if (emptyStateTitle) emptyStateTitle.textContent = "没有匹配的待办";
       if (emptyStateHint) {
         if (searchError) {
           emptyStateHint.textContent = "搜索失败,请稍后重试";
         } else if (matches > 0) {
           emptyStateHint.textContent =
-            "关键字「" + searchKeyword + "」有匹配项,换个筛选看看";
+            "有 " + matches + " 项匹配「" + searchKeyword + "」,换个筛选看看";
         } else {
           emptyStateHint.textContent =
             "没有与「" + searchKeyword + "」匹配的待办,换个关键字试试";
@@ -1188,16 +1242,20 @@
 
     if (emptyStateTitle) emptyStateTitle.textContent = getEmptyStateTitle();
     if (emptyStateHint) {
-      emptyStateHint.textContent =
-        todos.length === 0
-          ? "点击上方输入框,添加你的第一条待办吧 ✨"
-          : core.getEmptyStateText(todos, currentFilter) || "";
+      if (todos.length === 0) {
+        emptyStateHint.textContent = "点击上方输入框,添加你的第一条待办吧 ✨";
+      } else {
+        emptyStateHint.textContent = core.getEmptyStateText(todos, currentFilter) || "";
+      }
     }
-    // 只有"完全没有待办"时提供添加引导;筛选无匹配时添加按钮没有意义
-    if (emptyStateAction) emptyStateAction.hidden = todos.length !== 0;
+    // 列表非空但没有可见条目(筛选无匹配)时,不提供「添加第一个待办」入口
+    if (emptyStateAction) {
+      emptyStateAction.hidden = todos.length !== 0;
+    }
   }
 
   function getEmptyStateTitle() {
+    if (isSearching()) return "没有匹配的待办";
     if (todos.length === 0) return "还没有待办事项";
     if (currentFilter === FILTERS.ACTIVE) return "全部完成啦";
     if (currentFilter === FILTERS.COMPLETED) return "还没有已完成的事项";
@@ -1819,7 +1877,11 @@
    * 超时或数据变化会自动退出确认态,避免误删。
    */
   function onClearCompletedClick() {
-    var completedCount = core.getStats(todos).completed;
+    // 只清除当前视图(搜索态为命中集)中的已完成项,避免误删未命中的服务端条目
+    var completedIds = getActiveTodos()
+      .filter(function (t) { return t.completed; })
+      .map(function (t) { return t.id; });
+    var completedCount = completedIds.length;
     if (completedCount <= 0) {
       updateClearButton(completedCount);
       return;
@@ -1841,13 +1903,19 @@
     }
 
     resetClearConfirm(false);
-    var next = core.clearCompleted(todos);
-    if (next === todos) {
-      updateClearButton(completedCount);
+    var next = todos.filter(function (t) {
+      return completedIds.indexOf(t.id) < 0;
+    });
+    if (next.length === todos.length) {
+      updateClearButton(0);
       return;
     }
 
     todos = next;
+    // 搜索结果同步移除被清除的条目,否则投影仍会显示它们
+    searchResults = searchResults.filter(function (t) {
+      return completedIds.indexOf(t.id) < 0;
+    });
     // 清除后从第一页重新开始,避免保留过大的已加载深度
     visibleLimit = PAGE_SIZE;
     saveTodos();
@@ -1951,6 +2019,26 @@
   if (emptyStateAction) {
     emptyStateAction.addEventListener("click", function () {
       input.focus();
+    });
+  }
+
+  if (searchInput) {
+    // 输入法组合期间(如中文候选词)不检索,确认后再统一处理
+    searchInput.addEventListener("compositionstart", function () {
+      searchComposing = true;
+    });
+
+    searchInput.addEventListener("compositionend", function () {
+      searchComposing = false;
+      onSearchInput();
+    });
+  }
+
+  if (searchClearBtn) {
+    searchClearBtn.addEventListener("click", function () {
+      if (searchInput) searchInput.value = "";
+      exitSearch();
+      if (searchInput && typeof searchInput.focus === "function") searchInput.focus();
     });
   }
 
