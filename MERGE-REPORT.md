@@ -1,148 +1,124 @@
-# 分支整合报告:todo-web-app 全量 PR 收敛(2026-12-01)
+# 分支整合报告:todo-web-app 4 个功能 PR 收敛(2026-12-02)
 
-- 日期:2026-12-01
-- 工作区:`/workspaces/orchestration/jackycchen-todo-web-app-main__step-integrate-prs-r3`
-- 整合基线:`origin/main` = `e9c03f461cb4f3e0fdac57f29b9dbfe0152cda78`
-- 交付分支:`agent/wf-plan-snlvbkiryz`(交付钩子负责重命名/推送;本步骤未手动 push、未创建 PR,见 §7)
-- 基线测试:`node --test test/*.test.js` → 174 pass / 0 fail / 0 skipped
+- 日期:2026-12-02
+- 工作区:`/workspaces/orchestration/jackycchen-todo-web-app-main__step-integrate-r2`
+- 整合基线:`origin/main` = `5e430ac3e61da020f6c24d97caddefa734722b4b`
+- 交付分支:`agent/wf-plan-4rw3grdk4v`(交付钩子负责推送并创建最终 PR;
+  本步骤未 push、未创建/评论任何远端 PR)
+- 基线测试:`npm test`(即 `node --test test/*.test.js`)
 
-## 1. 执行过程
+## 1. 合并顺序与结果
+
+严格按指定顺序逐个执行 `git merge --no-ff`,每个来源分支一个独立 merge commit:
+
+| # | 来源分支 | PR | 功能 | merge commit | 合并后测试 |
+|---|---|---|---|---|---|
+| 1 | `origin/agent/wf-plan-v8v6p7lcmn` | #56 | 截止时间 `dueAt`(创建/编辑/过期提示/排序) | `24704ff` | 226 pass / 0 fail |
+| 2 | `origin/agent/wf-plan-8yavy1s2fo` | #51 | 列表默认按 `createdAt` 倒序 | `b6a0851` | 229 pass / 0 fail |
+| 3 | `origin/agent/wf-plan-0g2d6vwlvl` | #49 | 关键字搜索(清除按钮/状态区/搜索态统计) | `c455a53` | 240 pass / 0 fail |
+| 4 | `origin/agent/wf-plan-x3ij1ggb1y` | #48 | 关键字搜索(回车检索/搜索态写操作/分页) | `6a59782` | 244 pass / 0 fail |
+
+`agent/wf-plan-6st56p3woi`(PR #47)**未被合并**。校验:
 
 ```bash
-git fetch origin --prune
-git rev-parse HEAD origin/main          # 两者都是 e9c03f4, 工作树干净
-npm test                                # 基线 174 pass
+git merge-base --is-ancestor e8ec75a HEAD   # 非 0(PR #47 提交不在本分支)
+git log --oneline origin/main..HEAD          # 仅上述 4 个 merge commit 及其来源提交
 ```
 
-按要求顺序逐个合并,每个分支一个 `--no-ff` merge commit;`5b7rw9b061` /
-`xfb6jn4ruf` / `8bfq6tui1l` 都会改动 `server.js`,所以顺序按
-「README → 限流 → 优雅关闭 → 删除撤销」由低冲突到高冲突。
+## 2. 产品决策(语义冲突)
 
-| # | 分支 | 功能 | merge commit | 冲突 | 合并后测试 |
-|---|---|---|---|---|---|
-| 1 | `origin/agent/wf-plan-l32pk8hjxb` | README 增加 Pipeline Smoke 小节 | `bfb3c47` | 无 | 174 pass |
-| 2 | `origin/agent/wf-plan-5b7rw9b061` | 写接口按用户滑动窗口限流 | `ed62a49` | 无 | 184 pass |
-| 3 | `origin/agent/wf-plan-xfb6jn4ruf` | SIGTERM/SIGINT 优雅关闭 | `1562820` | `server.js`(1 处) | 190 pass |
-| 4 | `origin/agent/wf-plan-8bfq6tui1l` | 删除撤销(POST restore + 前端撤销提示) | `b81087e` | 无(见 §3 语义核对) | 199 pass |
-| 5 | 本步骤修复 | restore 接入写限流 + 测试 + 文档 | 本步骤尾提交(`fix(server): 撤销删除接口纳入写限流…`) | — | **200 pass** |
+两个排序 PR 对「默认顺序」给出不同结论:#51 要求默认 `createdAt` 倒序,#56 的
+`dueAt` 分支沿用优先级排序。本整合采用**默认 `createdAt` 倒序**(保留 #51 的
+产品结论),同时保留优先级「高→低 / 低→高」与「截止时间」视图;服务端 SQL 顺序
+`ORDER BY priority DESC, created_at ASC` 不变,排序仍只是前端渲染期变换。
 
-## 2. 冲突文件与解决决策
+## 3. 冲突文件与解决决策
 
-### 2.1 `server.js`(xfb6jn4ruf × 5b7rw9b061)
+冲突解决一律保留双方功能,未使用 `--ours` / `--theirs` 整体取舍,未删除或跳过
+任何测试,未放宽生产校验。
 
-- 冲突位置:`createApp()` 内 `loginFailures` / `registrationFailures` 之后,
-  HEAD 有 `writeAttempts`(写限流桶),分支有 `shutdownState`(关闭状态 + 在途计数)。
-- 解决:**两侧全部保留**,`writeAttempts` 在前、`shutdownState` 在后,
-  随后 `app.locals.shutdownState = shutdownState` 与在途请求计数中间件照常生效。
-  未使用 `--ours/--theirs`,未删除任何一行功能代码。
-- 语义核对:
-  - 安全头中间件仍排在 `express.json()` 之前,`JSON_BODY_LIMIT = "16kb"` 未变;
-  - `rateLimitWrite` 仍位于 `auth` 之后(`401` 优先于 `429`);
-  - `/healthz` 的 `shuttingDown` → 503 分支与 `store.ping()` 探测顺序正确;
-  - `startServer` 把同一个 `shutdownState` 注入 `createApp`,探活与关闭日志共享状态。
+### 3.1 `todo-core.js` / `todo.js`(排序 × 搜索 × 截止时间)
 
-### 2.2 `server.js`(8bfq6tui1l 自动合并,做语义核对而非直接接受)
+- 排序:统一 `SORT_MODES = { priority, due, created }`;`compareTodos` 恢复为
+  优先级倒序 + 同级 `createdAt` 升序,新增 `compareTodosByCreated`
+  (`createdAt` 倒序、`id` 兜底);`sortTodos(todos, order, mode)` 按模式分派,
+  兼容旧的 `asc/desc` 调用。
+- 搜索:三份搜索实现(main / #49 / #48)收敛为**单一架构**——服务端
+  `GET /api/todos?q=` 检索 + `todos` 全量数据 + `searchResults` 投影:
+  - `searchKeyword/searchResults/searchSeq/searchTimer/searchError/searchLoading`;
+  - `projectSearchResults()` 只做结果投影,不另排序;
+  - `runSearch/exitSearch/onSearchInput/onSearchKeydown` 统一防抖、Escape、
+    Enter 立即检索、过期响应丢弃、`q` 与 `since` 互斥(搜索期间暂停轮询);
+  - 吸收 #49 的 UI 行为:清除按钮、`search-status` aria-live、输入法组合处理、
+    搜索态空状态文案;统计(总数/已完成/剩余)与「清除已完成」按当前命中集口径;
+    搜索态「清除已完成」只删除命中且已完成的条目,不影响未命中的服务端数据;
+  - 保留 #48 的用例覆盖:搜索态新增/删除/勾选/编辑不误伤未命中项、迟到响应
+    丢弃、登出/切换账号重置搜索、搜索结果同样分页并支持「加载更多」。
+- 截止时间:`dueAt` 校验、过期标记 30 秒自动刷新、`datetime-local` 编辑无损
+  (秒/毫秒)均保留;排序与搜索视图共用同一 `dueAt` 数据。
 
-git 文本层面无冲突,但撤销删除新增的 `POST /api/todos/:id/restore` 是写接口,
-初版只挂了 `auth`,会绕开 `5b7rw9b061` 的写限流桶。按「双方功能完整保留」原则:
+### 3.2 `api.js`、`index.html`、`style.css`
 
-- 在 `server.js:649` 为 restore 路由补上 `rateLimitWrite`,与
-  POST/PATCH/DELETE 共用同一用户桶;
-- `test/rate-limit-write.test.js` 新增用例
-  「撤销删除 POST /api/todos/:id/restore 也计入同一个写桶」
-  (建 → 删 → 恢复 = 3 次,第 4 次返回 429),不放宽任何生产校验;
-- README「写接口限流」维度说明与代码注释同步补充 restore。
+- `api.js`:保留单一 `searchTodos(keyword)`;trim 后为空走普通列表,否则
+  `?q=`;q 与 since 互斥的注释合并保留。
+- `index.html`:筛选标签 + 4 个排序按钮(高→低 / 低→高 / 截止时间 / 创建时间)
+  + 搜索框(可见 label、`aria-label`、`maxlength=200`)+ 清除按钮 + 搜索状态区
+  并存;默认高亮「创建时间」。
+- `style.css`:合并三份搜索样式,统一 `.search-bar/.search-box/.search-input/
+  .todo-search`、自定义清除按钮、`.visually-hidden`、原生清除按钮隐藏;
+  保留 #48 的 `min-width: 0` 以避免窄屏溢出。
 
-### 2.3 README.md
+### 3.3 `test/frontend.test.js`
 
-三个分支都改 README,ort 自动合并成功。核对后确认以下小节同时存在且互不覆盖:
-「Pipeline Smoke」(l32)、「写接口限流」(5b7r)、「优雅关闭」(xfb6)、
-「撤销删除」与 restore API 行(8bfq)。
+三份搜索测试套件全部保留,并按最终产品决策修正**预期**(非删除/放宽):
 
-## 3. 功能保留核对表
+- 默认视图为 `createdAt` 倒序,相关期望顺序随之反转;搜索命中集同样按该视图排序。
+- 搜索态统计按命中集口径(#49 决策);#48 原「全局统计」断言改为命中集断言。
+- 搜索空状态标题统一为「没有匹配的待办」,文案保留关键字。
+- #48 的「防抖期内不发请求」断言适配测试环境 `TODO_SEARCH_DEBOUNCE_MS = 0`
+  (输入即检索);回车断言改为验证「回车会再发起一次带 q 的检索」。
+- 服务端列表断言按服务端真实顺序(优先级 DESC、`createdAt` ASC),不与前端
+  视图顺序混用。
+- #48 的 `seedUser` 用户重命名为 `kate48/liam48/mia48/nina48`,避免与其他
+  套件已注册用户冲突。
 
-| 回归点 | 状态 | 证据 |
-|---|---|---|
-| 12 位密码 `PASSWORD_MIN_LENGTH = 12` | 保留 | `server.js:35`;注册接口 400「至少 12 位」;冒烟用 9 位密码返回 400 |
-| 16kb 请求体限制 | 保留 | `JSON_BODY_LIMIT="16kb"`、`express.json({limit})`;冒烟 20KB → 413 |
-| 静态资源白名单 | 保留 | `STATIC_ASSETS` 6 项;`/server.js` → 404,`/todo.js` → 200 |
-| CSP / 安全头 | 保留 | 冒烟校验 CSP 与 `X-Content-Type-Options: nosniff` |
-| `q` 与 `since` 互斥 | 保留 | `server.js:553-570`;`?q=a&since=1` → 400 |
-| 关键字搜索 × 三态筛选 × 优先级排序 | 保留 | `index.html` 同时存在筛选 tab、排序按钮、搜索框;`todo.js` `visibleTodos()` 组合 `getVisibleTodos(filter)` + `sortTodos(order)`;`test/frontend.test.js` 组合用例通过 |
-| 轮询重绘 × 行内编辑 | 保留 | `todo.js:411` 存在 `.todo-item.is-editing` 时跳过重绘;frontend 用例「轮询重绘后编辑输入框应被恢复」通过 |
-| 分页 / 空状态 / 清除已完成 / 筛选标签并存 | 保留 | `index.html` 同时含 `list-pagination`、`empty-state`、`clear-completed-btn`、`filter-tab-*` |
-| 删除撤销 × 搜索/分页/轮询 | 保留 | `mergeRestoredItem` 同步 `searchResults`、`ensureTodoVisible` 保持分页可见性、`saveInFlight` 暂停轮询;`undoDelete` 结束时重跑搜索 |
-| 写限流 | 保留并补全 | 新增 restore 计数用例;冒烟第 5 次写(含 restore)→ 429 |
-| 优雅关闭 | 保留 | 子进程 SIGTERM 冒烟:exit code 0,输出 `server_shutdown_complete` |
+## 4. 最终测试
 
-## 4. 测试结果
-
-```
-node --test test/*.test.js
-ℹ tests 200
-ℹ pass 200
-ℹ fail 0
-ℹ cancelled 0
-ℹ skipped 0
-ℹ todo 0
+```bash
+npm test
+# ℹ tests 244
+# ℹ pass 244
+# ℹ fail 0
+# ℹ cancelled 0
+# ℹ skipped 0
+# ℹ todo 0
 ```
 
-测试数量演进:174(基线)→ 174(l32)→ 184(+10 写限流)→ 190(+6 优雅关闭)
-→ 199(+9 删除撤销)→ 200(+1 restore 写限流用例)。全部用例为真实执行,
-没有 `skip`、没有 `todo`。
+连续执行两次结果一致。测试数量演进:基线 → 226(#56)→ 229(#51)→ 240(#49)
+→ 244(#48),全部为真实执行,无 `skip`/`todo`。
 
 冲突标记扫描:
 
 ```bash
-git grep -n -E '^(<<<<<<<|=======|>>>>>>>)' -- . ':!node_modules'
-# 无输出(NO_CONFLICT_MARKERS)
+grep -rn '^<<<<<<<\|^>>>>>>>' --include='*.js' --include='*.html' \
+  --include='*.css' --include='*.md' . --exclude-dir=node_modules
+# 无输出
 ```
 
-## 5. 独立进程冒烟(非单元测试)
+## 5. 功能组合验证
 
-临时脚本(仓库外)对合并后代码实测:
+- 搜索 × 三态筛选 × 排序:筛选在命中集上 AND 过滤,排序在渲染期施加,
+  切换筛选/排序不重新请求,关键字不丢失。
+- 搜索 × 轮询:搜索期间无 `since` 请求;清空搜索后请求不带 `q` 的全量列表
+  并恢复轮询;任何请求都不会同时携带 `q` 与 `since`。
+- 搜索 × 写操作:搜索态删除/改名/新增不会误删未命中的服务端条目;
+  「清除已完成」只清除命中项。
+- 截止时间 × 搜索/排序/编辑:`dueAt` 在新增、编辑、过期标记、截止时间视图下
+  均正确;纯完成状态变更不跳位。
 
-```
-healthz 200 / CSP 存在 / nosniff
-register 201,  9 位密码 400
-20KB 请求体 413
-创建 201(priority=2 保留)
-GET ?q=第一 → 1 条
-GET ?q=a&since=1 → 400
-DELETE 204 → restore 200(priority 仍为 2)
-第 4 次写 201,第 5 次写 429,restore 在超限后同样 429
-/todo.js 200,/server.js 404
-子进程 SIGTERM → exit 0 + server_shutdown_complete 日志
-SMOKE_ALL_PASS
-```
+## 6. 交付说明
 
-## 6. 未合并分支及原因
-
-基线 `origin/main` 下共 38 个 `origin/agent/*` ref(以本轮 `fetch --prune` 后的
-ref 为准;分析规格快照为 27/11,ref 数量随后续推送变化):26 个已包含在 main 中,
-12 个未合并。本次合并分析规格认定的 4 个真增量分支;其余 8 个未合并:
-
-| 分支 | 结论 | 原因 |
-|---|---|---|
-| `wf-plan-0g2d6vwlvl` | 排除 | 前端关键字搜索的另一实现,已被 main 上 PR #52(`8e77088`)的搜索+排序+筛选组合取代;重复合入会产生两套搜索状态机 |
-| `wf-plan-6st56p3woi` | 排除 | 同上,搜索/投影渲染的早期实现,被 PR #52 取代 |
-| `wf-plan-x3ij1ggb1y` | 排除 | 同上,搜索实现(含另一套前端测试),被 PR #52 取代 |
-| `wf-plan-8yavy1s2fo` | 排除 | 把默认排序改为「创建时间倒序」,与 main 已落地的优先级排序(PR #50)产品决策冲突;需产品定调后单独 PR |
-| `task-ab556562` | 排除 | 筛选栏+创建时间/优先级排序的旧实现,已被 PR #50 / #52 与 main 现有三态筛选覆盖;`localStorage` 容错不在本轮范围 |
-| `task-f41b8bbf` | 排除 | P0 请求体/配额上限,其内容已通过 PR #44 等价落地(16kb、413/400、409 配额),重复合并会出现两套配额检查 |
-| `fms-fms-20261102-todo-inline-edit-pr-1793627814394-d4c160` | 排除 | 行内编辑功能已在 main 中(todo.js `.is-editing` 状态、轮询保留草稿),该分支为早期版本 |
-| `wf-plan-v8v6p7lcmn` | **延期,非丢弃** | `dueAt` 截止时间是一组独立新功能(15 文件、1809 行),与本次 4 个分支无交集;建议单独评审、单独 PR,避免在整合 PR 中引入未评审的大特性 |
-
-未关闭、未评论任何既有 PR,未修改任何远端分支。
-
-## 7. 交付说明与剩余风险
-
-1. 按环境策略,`git push` 由交付钩子执行,agent 不直接推送;任务文字中的
-   `agent/merge-all-prs-20261201` 由钩子统一命名/推送,本地提交位于
-   `agent/wf-plan-snlvbkiryz`(基线即 `origin/main`)。最终 PR 由钩子创建,
-   未对 main 做任何直接修改。
-2. 写限流与登录/注册限流仍是**进程内内存**实现,多实例不共享(README 已注明)。
-3. 优雅关闭的 `startServer().close()` 会关闭 SQLite 连接;老代码里只调用
-   `server.close(cb)` 的用法保持可用(不经过控制器时不关库)。
-4. `undoDelete` 在恢复失败时会回落到全量加载;配额已满的恢复返回 409,
-   前端提示后重新拉取,不会静默丢数据。
+- `git push` 由交付钩子执行,本步骤只在当前分支提交;未推送、未创建/评论 PR、
+  未修改任何远端分支或 main。
+- 最终整合 PR(由钩子创建)应列出 4 个来源 PR:#56、#51、#49、#48,
+  并明确 **不包含 PR #47(`agent/wf-plan-6st56p3woi`)**。
