@@ -375,6 +375,29 @@ test("getVisibleTodos 按 completed 只返回已完成项", () => {
   assert.deepEqual(core.getVisibleTodos(todos, core.FILTERS.COMPLETED), [todos[1]]);
 });
 
+test("getVisibleTodos 按 overdue 只返回截止时间已过的未完成项", () => {
+  const now = Date.UTC(2026, 11, 10, 12);
+  const todos = [
+    { completed: false, dueAt: now - 1 },
+    { completed: true, dueAt: now - 1 },
+    { completed: false, dueAt: Date.UTC(2026, 11, 11, 12) },
+    { completed: false, dueAt: null },
+  ];
+  const { ALL, ACTIVE, COMPLETED, OVERDUE } = core.FILTERS;
+
+  assert.deepEqual(core.getVisibleTodos(todos, OVERDUE, now), [todos[0]]);
+  assert.deepEqual(core.getVisibleTodos(todos, ALL, now), todos);
+  assert.deepEqual(core.getVisibleTodos(todos, ACTIVE, now), [todos[0], todos[2], todos[3]]);
+  assert.deepEqual(core.getVisibleTodos(todos, COMPLETED, now), [todos[1]]);
+
+  const nonMatches = [
+    { completed: false, dueAt: now },
+    { completed: false, dueAt: String(now - 1) },
+  ];
+  assert.deepEqual(core.getVisibleTodos(nonMatches, OVERDUE, now), []);
+  assert.equal(core.getEmptyStateText(nonMatches, OVERDUE, undefined, now), "没有逾期未完成的待办");
+});
+
 test("getVisibleTodos 默认/非法筛选返回全部导航副本", () => {
   const todos = makeTodos([
     { id: "a", text: "写代码", completed: false },

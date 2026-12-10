@@ -73,9 +73,8 @@
       : 5000;
 
   /**
-   * 过期标记刷新间隔(ms)。默认 30s,可通过 window.TODO_OVERDUE_REFRESH_MS
-   * 覆盖(测试用)。页面空闲、数据无变化时轮询不会重绘,靠这个定时器
-   * 就地翻转 is-overdue 与无障碍标签,避免条目跨过截止时间后长时间不提示。
+   * 过期状态刷新间隔(ms)。默认 30s,可通过 window.TODO_OVERDUE_REFRESH_MS
+   * 覆盖(测试用)。即使数据无变化,也会刷新过期徽标与「逾期未完成」列表。
    */
   var configuredOverdueRefresh =
     typeof window !== "undefined" ? Number(window.TODO_OVERDUE_REFRESH_MS) : NaN;
@@ -110,6 +109,7 @@
   var pollTimer = null;
   var pollInFlight = false;
   var overdueTimer = null;
+  var lastRenderAt = 0;
   var saveInFlight = 0;
   var saveQueue = Promise.resolve();
   var noticeTimer = null;
@@ -508,16 +508,22 @@
     }
   }
 
-  /* ---------- 过期标记定时刷新 ---------- */
+  /* ---------- 过期状态定时刷新 ---------- */
 
-  /**
-   * 就地刷新当前已渲染条目的过期状态(不重建 DOM、不发请求)。
-   * 数据不变时增量轮询不会触发重绘,靠该函数让跨过截止时间的条目
-   * 及时标记为过期;同时也修正完成/取消完成后残留的 aria-label。
-   */
-  function refreshOverdueMarks(now) {
+  function refreshOverdueState() {
+    var current = Date.now();
+    if (currentFilter === FILTERS.OVERDUE) {
+      // 未显示的条目也可能刚过期;只有筛选结果变化时才重建列表。
+      if (getActiveTodos().some(function (todo) {
+        return core.isOverdue(todo, lastRenderAt) !== core.isOverdue(todo, current);
+      })) {
+        render(current);
+      }
+      return;
+    }
+
+    // 其他筛选只需就地更新徽标,不重建 DOM、不发请求。
     if (!list || !list.children) return;
-    var current = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
     for (var i = 0; i < list.children.length; i++) {
       var li = list.children[i];
       if (!li || !li.dataset || !li.dataset.id) continue;
@@ -531,7 +537,7 @@
     stopOverdueRefresh();
     if (!(OVERDUE_REFRESH_MS > 0)) return;
     overdueTimer = window.setInterval(function () {
-      refreshOverdueMarks();
+      refreshOverdueState();
     }, OVERDUE_REFRESH_MS);
     // Node 测试环境下避免定时器阻止进程退出
     if (overdueTimer && typeof overdueTimer.unref === "function") overdueTimer.unref();
@@ -681,15 +687,15 @@
   }
 
   // 页面隐藏时暂停轮询与过期刷新定时器(后台标签页会被节流,继续跑没有收益);
-  // 恢复可见时立即补刷过期标记、拉取一次并恢复两个定时器。
+  // 恢复可见时立即补刷过期状态、拉取一次并恢复两个定时器。
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
         stopPolling();
         stopOverdueRefresh();
       } else if (isLoggedIn()) {
-        // 页面隐藏期间可能已跨过截止时间:恢复可见时立即就地补刷过期标记
-        refreshOverdueMarks();
+        // 页面隐藏期间可能已跨过截止时间:恢复可见时立即补刷
+        refreshOverdueState();
         startOverdueRefresh();
         if (!isSearching()) {
           startPolling();
@@ -920,16 +926,18 @@
    * 放在这里是为了让分页切片(getVisiblePage)与「加载更多」看到同一顺序。
    * 搜索态同样走这里,保证搜索结果与普通列表共用同一套排序口径。
    */
-  function getVisibleTodos() {
+  function getVisibleTodos(now) {
     return core.sortTodos(
-      core.getVisibleTodos(getActiveTodos(), currentFilter),
+      core.getVisibleTodos(getActiveTodos(), currentFilter, now),
       currentSortOrder,
       currentSortMode
     );
   }
 
-  function render() {
-    var visible = getVisibleTodos();
+  function render(now) {
+    if (now === undefined) now = Date.now();
+    lastRenderAt = now;
+    var visible = getVisibleTodos(now);
     // 只渲染当前已加载的一页,剩余条目由「加载更多」按需追加
     var page = core.getVisiblePage(visible, visibleLimit);
 
@@ -939,7 +947,7 @@
     try {
       list.innerHTML = "";
       page.forEach(function (todo) {
-        list.appendChild(createTodoItem(todo));
+        list.appendChild(createTodoItem(todo, now));
       });
     } finally {
       isRendering = false;
@@ -948,14 +956,14 @@
     renderSummary();
     renderClearCompletedButton();
     renderSearchStatus();
-    updateEmptyState(visible.length);
+    updateEmptyState(visible.length, now);
     renderPagination(visible.length);
     restoreEditMode(page);
   }
 
-  function createTodoItem(todo) {
+  function createTodoItem(todo, now) {
     var li = document.createElement("li");
-    var badge = core.getDueBadge(todo, Date.now());
+    var badge = core.getDueBadge(todo, now);
     var overdue = !!badge && badge.overdue;
     li.className =
       "todo-item" +
@@ -1224,7 +1232,7 @@
     return saveQueue;
   }
 
-  function updateEmptyState(visibleCount) {
+  function updateEmptyState(visibleCount, now) {
     if (visibleCount > 0) {
       emptyState.hidden = true;
       return;
@@ -1257,7 +1265,7 @@
       if (todos.length === 0) {
         emptyStateHint.textContent = "点击上方输入框,添加你的第一条待办吧 ✨";
       } else {
-        emptyStateHint.textContent = core.getEmptyStateText(todos, currentFilter) || "";
+        emptyStateHint.textContent = core.getEmptyStateText(todos, currentFilter, undefined, now) || "";
       }
     }
     // 列表非空但没有可见条目(筛选无匹配)时,不提供「添加第一个待办」入口
@@ -1271,6 +1279,7 @@
     if (todos.length === 0) return "还没有待办事项";
     if (currentFilter === FILTERS.ACTIVE) return "全部完成啦";
     if (currentFilter === FILTERS.COMPLETED) return "还没有已完成的事项";
+    if (currentFilter === FILTERS.OVERDUE) return "没有符合筛选的事项";
     return "暂无待办";
   }
 
@@ -1847,9 +1856,7 @@
   }
 
   function setFilter(filter) {
-    if (filter !== FILTERS.ALL && filter !== FILTERS.ACTIVE && filter !== FILTERS.COMPLETED) {
-      return;
-    }
+    if (Object.values(FILTERS).indexOf(filter) === -1) return;
     currentFilter = filter;
     // 切换筛选后从第一页开始,避免沿用上个筛选的加载深度
     visibleLimit = PAGE_SIZE;
