@@ -17,7 +17,7 @@
   "use strict";
 
   /** 筛选状态 */
-  var FILTERS = { ALL: "all", ACTIVE: "active", COMPLETED: "completed" };
+  var FILTERS = { ALL: "all", ACTIVE: "active", COMPLETED: "completed", OVERDUE: "overdue" };
 
   /**
    * 优先级取值:数值越大越靠前。
@@ -472,13 +472,16 @@
     return next.length === todos.length ? todos : next;
   }
 
-  /** 按筛选状态过滤 */
-  function getVisibleTodos(todos, filter) {
+  /** 按筛选状态过滤;同一批逾期判断使用同一个时间 */
+  function getVisibleTodos(todos, filter, now) {
     switch (filter) {
       case FILTERS.ACTIVE:
         return todos.filter(function (t) { return !t.completed; });
       case FILTERS.COMPLETED:
         return todos.filter(function (t) { return t.completed; });
+      case FILTERS.OVERDUE:
+        var current = Number.isFinite(now) ? now : Date.now();
+        return todos.filter(function (t) { return isOverdue(t, current); });
       default:
         return todos.slice();
     }
@@ -533,23 +536,24 @@
    * 否则据数据与筛选返回对应提示,区分"完全无待办"与"筛选无匹配"。
    * 传入 keyword 时按搜索语境措辞(搜索结果为空 / 结果集被筛选收窄)。
    */
-  function getEmptyStateText(todos, filter, keyword) {
+  function getEmptyStateText(todos, filter, keyword, now) {
     var query = normalizeSearchQuery(keyword);
     var list = Array.isArray(todos) ? todos : [];
 
-    if (getVisibleTodos(list, filter).length > 0) return null;
+    if (getVisibleTodos(list, filter, now).length > 0) return null;
 
     if (query) {
       if (list.length === 0) return "没有找到包含「" + query + "」的待办 🔍";
       if (filter === FILTERS.ACTIVE) return "匹配「" + query + "」的待办都已完成 🎉";
       if (filter === FILTERS.COMPLETED) return "匹配「" + query + "」的待办中还没有已完成的";
+      if (filter === FILTERS.OVERDUE) return "匹配「" + query + "」的待办中没有逾期未完成的";
       return "没有找到包含「" + query + "」的待办 🔍";
     }
 
-    if (!Array.isArray(todos)) return "暂无待办,添加一条开始吧 ✨";
-    if (todos.length === 0) return "暂无待办,添加一条开始吧 ✨";
+    if (list.length === 0) return "暂无待办,添加一条开始吧 ✨";
     if (filter === FILTERS.ACTIVE) return "没有未完成的待办 🎉";
     if (filter === FILTERS.COMPLETED) return "还没有已完成的待办 💪";
+    if (filter === FILTERS.OVERDUE) return "没有逾期未完成的待办";
     return "暂无符合条件的待办";
   }
 

@@ -179,7 +179,7 @@ const authTabs = [
   Object.assign(createElement("button"), { dataset: { authTab: "login" } }),
   Object.assign(createElement("button"), { dataset: { authTab: "register" } }),
 ];
-const filterBtns = ["all", "active", "completed"].map((f) => {
+const filterBtns = ["all", "active", "completed", "overdue"].map((f) => {
   const b = createElement("button");
   b.dataset.filter = f;
   return b;
@@ -341,8 +341,8 @@ const flush = () => settleInflight(60);
 
 /** 轮询等待某个条件成立,避免依赖固定延时导致用例在繁忙环境下偶发失败 */
 async function waitFor(predicate, message = "等待条件超时", timeoutMs = 4000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
+  const start = performance.now();
+  while (performance.now() - start < timeoutMs) {
     if (predicate()) return;
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -468,7 +468,8 @@ const waitSearch = (ms = 400) => new Promise((r) => setTimeout(r, ms));
  * 相比「注册后逐条通过表单新增」,少了一次 loadTodos 与本地新增的竞态,
  * 让搜索用例只依赖可观测的渲染结果。
  */
-async function seedUser(username, texts) {
+async function seedUser(username, seeds) {
+  const items = seeds.map((seed) => typeof seed === "string" ? { text: seed } : seed);
   const password = "secret1234567";
   const reg = await fetch(`${base}/api/register`, {
     method: "POST",
@@ -477,11 +478,11 @@ async function seedUser(username, texts) {
   });
   assert.equal(reg.status, 201, `API 注册 ${username} 应成功`);
 
-  for (const text of texts) {
+  for (const item of items) {
     const res = await fetch(`${base}/api/todos`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(item),
     });
     assert.equal(res.status, 201);
   }
@@ -492,7 +493,7 @@ async function seedUser(username, texts) {
   submitForm("login-form");
 
   // 默认视图按创建时间倒序:第一页是最后创建的 20 条
-  const expectedPage = texts.slice().reverse().slice(0, Math.min(20, texts.length));
+  const expectedPage = items.map((item) => item.text).reverse().slice(0, 20);
   await waitFor(() => {
     if (getElement("current-user").textContent !== username) return false;
     const shown = renderedItems().map((i) => i.text);
@@ -2691,4 +2692,64 @@ test("关键字搜索:命中结果沿用每页 20 条分页与加载更多", asy
   assert.equal(getElement("todo-list").children.length, 20);
   assert.equal(getElement("stats-total").textContent, "26");
 
+});
+
+test("逾期未完成筛选:固定时间覆盖四条样例、点击与键盘入口", async (t) => {
+  // DOM 桩不解析 index.html,单独校验实际入口的标签语义与初始状态。
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const tablist = /<div[^>]*role="tablist"[^>]*aria-label="筛选待办"[^>]*>([\s\S]*?)<\/div>/.exec(html);
+  assert.ok(tablist, "筛选工具栏应包含待办筛选 tablist");
+  const entry = /<button\b[^>]*data-filter="overdue"[^>]*>逾期未完成<\/button>/.exec(tablist[1]);
+  assert.ok(entry, "逾期未完成入口应位于待办筛选 tablist 内");
+  for (const attr of [
+    'type="button"', 'id="filter-tab-overdue"', 'class="filter-btn"', 'role="tab"',
+    'aria-selected="false"', 'aria-controls="todo-panel"', 'tabindex="-1"',
+  ]) {
+    assert.ok(entry[0].includes(attr), `筛选入口应包含 ${attr}`);
+  }
+
+  let now = Date.UTC(2025, 4, 20, 12);
+  const tomorrow = Date.UTC(2025, 4, 21, 12);
+  const seeds = [
+    { text: "已逾期未完成", completed: false, dueAt: now - 1 },
+    { text: "已逾期已完成", completed: true, dueAt: now - 1 },
+    { text: "明天到期未完成", completed: false, dueAt: tomorrow },
+    { text: "无截止时间未完成", completed: false, dueAt: null },
+  ];
+  await seedUser("overdue_filter", seeds);
+  t.mock.method(Date, "now", () => now);
+
+  const [all, active, completed, overdue] = filterBtns;
+  const expected = seeds.slice().reverse().map(({ text, completed }) => ({ text, completed }));
+  overdue.handlers.click[0]();
+  assert.deepEqual(renderedItems(), [expected[3]]);
+  assert.equal(overdue.getAttribute("aria-selected"), "true");
+  assert.equal(overdue.getAttribute("tabindex"), "0");
+  assert.equal(all.getAttribute("tabindex"), "-1");
+  assert.equal(getElement("todo-panel").getAttribute("aria-labelledby"), "filter-tab-overdue");
+
+  all.handlers.click[0]();
+  assert.deepEqual(renderedItems(), expected);
+  active.handlers.click[0]();
+  assert.deepEqual(renderedItems(), expected.filter((item) => !item.completed));
+  completed.handlers.click[0]();
+  assert.deepEqual(renderedItems(), expected.filter((item) => item.completed));
+
+  const focus = t.mock.method(overdue, "focus");
+  completed.handlers.keydown[0]({ key: "ArrowRight", preventDefault() {} });
+  assert.equal(focus.mock.callCount(), 1);
+  assert.equal(overdue.getAttribute("aria-selected"), "true");
+  assert.deepEqual(renderedItems(), [expected[3]]);
+
+  // 搜索只匹配明天到期项,筛选仍先将其排除;跨过截止时间后应自动出现。
+  typeSearch("明天");
+  await waitFor(() => /找到 1 项匹配/.test(getElement("search-status").textContent));
+  assert.deepEqual(renderedItems(), []);
+  assert.equal(getElement("empty-state").hidden, false);
+  assert.equal(getElement("empty-state-action").hidden, true);
+
+  now = tomorrow + 1;
+  await waitFor(() => renderedItems().length === 1, "明天到期项逾期后应自动进入筛选结果");
+  assert.deepEqual(renderedItems(), [expected[1]]);
+  assert.equal(getElement("empty-state").hidden, true);
 });
