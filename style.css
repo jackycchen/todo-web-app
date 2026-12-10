@@ -287,7 +287,11 @@ body {
   margin-bottom: 0;
 }
 
-/* 关键字搜索:输入框 + 清除按钮,与三态筛选组合生效 */
+.filter-toolbar .filters[role="tablist"] {
+  flex-wrap: wrap;
+}
+
+/* 关键字搜索:输入框 + 清除按钮,与列表筛选组合生效 */
 .search-box,
 .search-bar {
   display: flex;

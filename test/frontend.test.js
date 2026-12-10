@@ -179,7 +179,7 @@ const authTabs = [
   Object.assign(createElement("button"), { dataset: { authTab: "login" } }),
   Object.assign(createElement("button"), { dataset: { authTab: "register" } }),
 ];
-const filterBtns = ["all", "active", "completed"].map((f) => {
+const filterBtns = ["all", "active", "completed", "overdue"].map((f) => {
   const b = createElement("button");
   b.dataset.filter = f;
   return b;
@@ -341,8 +341,8 @@ const flush = () => settleInflight(60);
 
 /** 轮询等待某个条件成立,避免依赖固定延时导致用例在繁忙环境下偶发失败 */
 async function waitFor(predicate, message = "等待条件超时", timeoutMs = 4000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (predicate()) return;
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -1505,6 +1505,72 @@ test("搜索 × 排序组合:搜索结果同样跟随排序方向,且切排序�
 });
 
 /* ---------- 截止时间(dueAt) ---------- */
+
+test("逾期未完成筛选:点击与键盘切换、其他筛选不变、跨过截止时间自动更新", async (t) => {
+  // DOM 桩不解析 index.html,单独检查实际入口在可访问的筛选栏内。
+  const indexHtml = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const tabList = /<div[^>]*role="tablist"[^>]*aria-label="筛选待办"[^>]*>([\s\S]*?)<\/div>/.exec(indexHtml);
+  assert.ok(tabList, "应存在待办筛选标签栏");
+  const tab = /<button\b([^>]*\bdata-filter="overdue"[^>]*)>逾期未完成<\/button>/.exec(tabList[1]);
+  assert.ok(tab, "筛选栏应包含「逾期未完成」按钮");
+  for (const attr of ['id="filter-tab-overdue"', 'role="tab"', 'aria-controls="todo-panel"', 'aria-selected="false"', 'tabindex="-1"']) {
+    assert.ok(tab[1].includes(attr), `逾期筛选应设置 ${attr}`);
+  }
+
+  getElement("logout-btn").handlers.click[0]();
+  await flush();
+  await registerAndSeed("overdue_filter", []);
+  const [all, active, completed, overdue] = filterBtns;
+  all.handlers.click[0]();
+
+  const now = Date.UTC(2025, 0, 15, 12);
+  const tomorrow = now + 86_400_000;
+  const fixtures = [
+    ["已逾期未完成", now - 60_000],
+    ["已逾期已完成", now - 60_000],
+    ["明天到期未完成", tomorrow],
+    ["无截止时间未完成", null],
+  ];
+  for (const [text, dueAt] of fixtures) {
+    fillInput("todo-input", text);
+    fillInput("todo-due-input", dueAt === null ? "" : core.dueAtToInputValue(dueAt));
+    submitForm("todo-form");
+    await flush();
+  }
+  clickCheckbox(renderedItems().findIndex((item) => item.text === "已逾期已完成"));
+  await flush();
+
+  const texts = () => renderedItems().map((item) => item.text).sort();
+  let clock = now;
+  const mockedNow = t.mock.method(Date, "now", () => clock);
+  try {
+    overdue.handlers.click[0]();
+    assert.deepEqual(texts(), ["已逾期未完成"]);
+    assert.equal(overdue.getAttribute("aria-selected"), "true");
+    assert.equal(overdue.getAttribute("tabindex"), "0");
+    assert.equal(getElement("todo-panel").getAttribute("aria-labelledby"), "filter-tab-overdue");
+
+    all.handlers.click[0]();
+    assert.deepEqual(texts(), fixtures.map(([text]) => text).sort());
+    active.handlers.click[0]();
+    assert.deepEqual(texts(), ["已逾期未完成", "明天到期未完成", "无截止时间未完成"].sort());
+    completed.handlers.click[0]();
+    assert.deepEqual(texts(), ["已逾期已完成"]);
+
+    clock = tomorrow;
+    completed.handlers.keydown[0]({ key: "ArrowRight", preventDefault() {} });
+    assert.equal(overdue.getAttribute("aria-selected"), "true");
+    assert.equal(completed.getAttribute("tabindex"), "-1");
+    assert.deepEqual(texts(), ["已逾期未完成"], "恰好到期不算逾期");
+
+    clock += 1;
+    await waitFor(() => texts().length === 2, "跨过截止时间后应自动刷新筛选结果");
+    assert.deepEqual(texts(), ["已逾期未完成", "明天到期未完成"].sort());
+  } finally {
+    mockedNow.mock.restore();
+    all.handlers.click[0]();
+  }
+});
 
 test("截止时间:新增填写、过期标记、按截止时间排序、完成与编辑清除", async () => {
   // DOM 桩不解析 index.html,截止时间输入与排序入口只能静态断言

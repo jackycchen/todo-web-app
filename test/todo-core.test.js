@@ -375,6 +375,25 @@ test("getVisibleTodos 按 completed 只返回已完成项", () => {
   assert.deepEqual(core.getVisibleTodos(todos, core.FILTERS.COMPLETED), [todos[1]]);
 });
 
+test("getVisibleTodos 按 overdue 只返回严格超过截止时间的未完成项", () => {
+  const now = Date.UTC(2025, 0, 15, 12);
+  const todos = [
+    { text: "已逾期未完成", completed: false, dueAt: now - 1 },
+    { text: "已逾期已完成", completed: true, dueAt: now - 1 },
+    { text: "明天到期未完成", completed: false, dueAt: now + 86_400_000 },
+    { text: "无截止时间未完成", completed: false, dueAt: null }
+  ];
+
+  assert.deepEqual(core.getVisibleTodos(todos, core.FILTERS.OVERDUE, now), [todos[0]]);
+  assert.deepEqual(core.getVisibleTodos(todos, core.FILTERS.OVERDUE, now - 1), []);
+  assert.deepEqual(core.getVisibleTodos(todos, core.FILTERS.ALL, now), todos);
+  assert.deepEqual(core.getVisibleTodos(todos, core.FILTERS.ACTIVE, now), [todos[0], todos[2], todos[3]]);
+  assert.deepEqual(core.getVisibleTodos(todos, core.FILTERS.COMPLETED, now), [todos[1]]);
+  assert.equal(core.getEmptyStateText(todos, core.FILTERS.OVERDUE, null, now), null);
+  assert.match(core.getEmptyStateText(todos, core.FILTERS.OVERDUE, null, now - 1), /截止时间且未完成/);
+  assert.match(core.getEmptyStateText(todos, core.FILTERS.OVERDUE, "待办", now - 1), /没有逾期未完成/);
+});
+
 test("getVisibleTodos 默认/非法筛选返回全部导航副本", () => {
   const todos = makeTodos([
     { id: "a", text: "写代码", completed: false },
